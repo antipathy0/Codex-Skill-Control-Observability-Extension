@@ -1,0 +1,24 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "personal-learning",
+  "version": "1.0.0",
+  "description": "创建课程练习目录和讲解脚手架。",
+  "author": {
+    "name": "Personal Skills"
+  },
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "Learning",
+        "shortDescription": "课程练习与教学",
+        "longDescription": "创建课程练习目录和讲解脚手架。",
+        "developerName": "Personal Skills",
+        "category": "Education & Research",
+        "capabilities": [],
+        "brandColor": "#215C87",
+        "logo": "./assets/icon.png",
+        "composerIcon": "./assets/icon.png"
+      }
+    }
+  }
+}

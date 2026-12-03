@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN" data-host="personal-skills-fixture" data-build="fixture-1" data-protocol="1" data-install="enabled">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src @@CSP@@; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+  <title>Personal Skills · 本地工作台</title>
+  <style>@@CSS@@</style>
+</head>
+<body>
+  <main>
+    <header>
+      <div>
+        <h1>Personal Skills</h1>
+        <p class="muted">本地工作台 · 使用现有 Codex CLI</p>
+      </div>
+      <div class="row">
+        <button id="reload" type="button">重新挂载</button>
+        <button id="stop" type="button">停用工具栏</button>
+      </div>
+    </header>
+    <section class="context" aria-label="项目和会话">
+      <div class="row"><strong>项目</strong><span id="project">正在读取</span><button id="project-picker" type="button">选择目录</button></div>
+      <div class="row"><strong>会话</strong><select id="sessions" aria-label="项目会话"><option value="">未绑定</option></select><button id="load-sessions" type="button">读取项目会话</button></div>
+    </section>
+    <output id="status" class="muted" aria-live="polite">正在读取技能索引</output>
+    <section id="workspace" aria-label="本地工作台">
+      <form data-fixture-composer aria-label="本地测试输入框">
+        <label for="probe">本地测试输入框</label>
+        <textarea id="probe" placeholder="此区域用于验证布局和输入，内容留在本页" rows="2"></textarea>
+        <div class="row"><button type="submit">本地回显</button><output id="echo" class="muted" aria-live="polite"></output></div>
+      </form>
+    </section>
+  </main>
+  <script>@@RENDERER@@</script>
+  <script>@@PANEL@@</script>
+</body>
+</html>

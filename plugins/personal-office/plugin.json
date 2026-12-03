@@ -1,0 +1,24 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "personal-office",
+  "version": "1.0.0",
+  "description": "编辑已有稿件，理清段落次序、主线与衔接。",
+  "author": {
+    "name": "Personal Skills"
+  },
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "Office",
+        "shortDescription": "文档编辑与文章结构",
+        "longDescription": "编辑已有稿件，理清段落次序、主线与衔接。",
+        "developerName": "Personal Skills",
+        "category": "Productivity",
+        "capabilities": [],
+        "brandColor": "#89513F",
+        "logo": "./assets/icon.png",
+        "composerIcon": "./assets/icon.png"
+      }
+    }
+  }
+}

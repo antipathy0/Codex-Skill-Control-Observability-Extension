@@ -1,0 +1,20 @@
+{
+  "name": "personal-development",
+  "version": "1.0.0",
+  "description": "迁移 TypeScript 测试、配置提交检查、梳理软件交付流程。",
+  "author": {
+    "name": "Personal Skills"
+  },
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Development",
+    "shortDescription": "测试、提交检查与工程设计",
+    "longDescription": "迁移 TypeScript 测试、配置提交检查、梳理软件交付流程。",
+    "developerName": "Personal Skills",
+    "category": "Developer Tools",
+    "capabilities": [],
+    "brandColor": "#3D4B91",
+    "logo": "./assets/icon.png",
+    "composerIcon": "./assets/icon.png"
+  }
+}
