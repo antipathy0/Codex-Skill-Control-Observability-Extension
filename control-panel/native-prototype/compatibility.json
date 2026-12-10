@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "builds": {
+    "26.1120.6357.0": {
+      "mount": true,
+      "session": true,
+      "draft": false,
+      "audit": false
+    },
+    "26.1123.13983.0": {
+      "mount": true,
+      "session": true,
+      "draft": true,
+      "audit": true,
+      "nameDraft": true
+    },
+    "26.1201.5006.0": {
+      "mount": true,
+      "session": true,
+      "draft": true,
+      "audit": true,
+      "nameDraft": true,
+      "pickerDraft": true
+    }
+  }
+}

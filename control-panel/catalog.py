@@ -140,7 +140,7 @@ class Skill:
             return ""
 
 
-def scan(project, market=MARKET_ROOT, user_root=None, *, codex_home=None):
+def scan(project, market=MARKET_ROOT, user_root=None, *, codex_home=None, discovered=()):
     user_root = user_root or Path.home()
     codex_home = codex_home or user_root / ".codex"
     errors, found, installed = [], {}, []
@@ -195,6 +195,25 @@ def scan(project, market=MARKET_ROOT, user_root=None, *, codex_home=None):
                                      active=active, version=version.name, package_root=version,
                                      tools=with_tools)
 
+    for entry in discovered:
+        # Add only the individual file Codex reported. Keep the general directory walk link-free.
+        reported = Path(entry["path"].removeprefix("\\\\?\\"))
+        if not reported.is_absolute() or reported.name.casefold() != "skill.md":
+            continue
+        try:
+            path = reported.resolve(strict=True)
+            key = path_key(path)
+            if key in found:
+                continue
+            if path.name.casefold() != "skill.md" or not path.is_file() or linked(path):
+                continue
+        except (OSError, RuntimeError, ValueError):
+            continue
+        plugin_id = entry.get("pluginId")
+        plugin = plugin_id if isinstance(plugin_id, str) and "@" in plugin_id else ""
+        found[key] = (path, {"origin": plugin or str(path.parent), "plugin": plugin,
+                             "discovered": True, "enabled": entry["enabled"]})
+
     results = []
     for key, (path, info) in found.items():
         try:
@@ -225,20 +244,22 @@ def scan(project, market=MARKET_ROOT, user_root=None, *, codex_home=None):
         dependency = row.get("dependencies", {})
         provenance = row.get("source", {})
         origin = provenance.get("source") or info["origin"]
-        association = ("实际封装" if plugin.endswith("@personal-skills") else "索引关联" if row else "扫描发现")
+        association = ("Codex 发现" if info.get("discovered") else "实际封装" if plugin.endswith("@personal-skills")
+                       else "索引关联" if row else "扫描发现")
         license_label = row.get("license") or ""
         if isinstance(license_label, dict):
             license_label = license_label.get("id") or json.dumps(license_label, ensure_ascii=False)
         notes = []
         if front_manual and not manual:
-            notes.append("原说明标为仅手动，面板任务将用官方元数据执行该策略。")
+            notes.append("原说明标为仅手动，Skill 元数据尚未声明该策略。")
         if not info.get("active", True):
             notes.append("插件版本未启用或属于历史缓存。")
         if row.get("status") == "deferred":
             notes.append(str(row.get("reason") or "迁移暂缓"))
+        default = ("manual" if manual or front_manual else "auto") if active and info.get("enabled", True) else "off"
         results.append(Skill(
             key, name, str(meta.get("description") or row.get("description", "")), category,
-            origin, association, path, ("manual" if manual or front_manual else "auto") if active else "off",
+            origin, association, path, default,
             available=info.get("active", True), plugin=plugin, version=info.get("version", ""), sha=sha,
             license=str(license_label), notes=" ".join(notes), dependency_skills=dependency.get("referenced_skills", []),
             dependency_tools=tools or dependency.get("declared_tools", []),

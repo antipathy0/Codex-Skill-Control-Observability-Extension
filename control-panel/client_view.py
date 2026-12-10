@@ -83,7 +83,7 @@ class ClientView:
     def change(self, request):
         return self.change_project(self.resolve(), request)
 
-    def change_project(self, project, request, *, thread=None):
+    def change_project(self, project, request, *, thread=None, one_entry_per_name=False):
         if not isinstance(request, dict) or not self.scope or request.get("scope") != self.scope:
             raise Blocked("会话已切换，操作已取消。")
         action = request.get("action")
@@ -110,6 +110,10 @@ class ClientView:
                     fingerprint = row.fingerprint
                     if not fingerprint or self.preferences.policy(row, project, thread) == "off":
                         raise Blocked("技能已禁用或无法核对内容。")
+                    if one_entry_per_name:
+                        for sibling in self.rows.values():
+                            if sibling.key != row.key and sibling.name.casefold() == row.name.casefold():
+                                selected.pop(sibling.key, None)
                     selected[row.key] = fingerprint
                 else:
                     selected.pop(row.key, None)

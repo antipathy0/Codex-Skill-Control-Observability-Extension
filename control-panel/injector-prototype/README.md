@@ -1,15 +1,5 @@
 # Personal Skills Injector 测试宿主
 
-## 本地工作台
-
-运行 `desktop\Launch.ps1` 打开 Visual Studio 自带 WebView2 程序集构建的 Windows 工作台。工作台通过私有 stdio 连接现有 Personal Skills 后端。浏览器内容由宿主在进程内提供，外部导航和渲染层自带项目路径的请求会被阻止。
-
-- `-Project <目录>` 从指定项目打开。也可以在窗口内用系统文件夹选择器切换。
-- `-Diagnostics` 只读显示实际客户端版本及原生适配状态。
-- `-Uninstall` 在关闭工作台后移除本工具拥有且哈希匹配的构建文件。项目偏好及 WebView2 本地数据保留。再次启动即可重建。
-
-项目选择和原浮窗共用原有偏好格式。若浮窗是在本次更新前打开的，先关闭重开一次即可使用新版的并发写入检查。独立工作台的会话选择由官方 App Server 确认。聊天中的当前前台会话需要在工作台明确选择，或者使用复制功能手动应用到现有聊天。
-
 ## 第二阶段浏览器原型
 
 第二阶段原型使用 Python 标准库和本地 HTML。Loader 支持的唯一宿主是 `personal-skills-fixture`，构建 `fixture-1`，协议 1。目录中没有 Codex 启动、注入或配置写入入口。

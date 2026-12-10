@@ -1,19 +1,45 @@
-# Personal Skills 本地市场
+# Personal Skills
 
-六个插件由同一份个人市场清单登记。Codex 的插件目录中可选择 **Personal Skills**，按名称找到 Learning、Development、Research、Office、Design 和 Management。
+Personal Skills 是 Codex 输入框上方的 Skill 快捷调用与观测工具。工具栏按分类和插件选择 Skill，保存项目收藏及多选，生成原生引用，并按轮次展示真实运行事件及模型自报。原生工具栏不可用时，日用启动器打开普通 Codex。
 
-## 目录与来源
+## 从源码启动
 
-- 市场清单位于 `%USERPROFILE%\.agents\plugins\marketplace.json`，其中的 `source.path` 相对于用户目录解析。
-- `plugins/` 是插件源，`SKILLS.md` 是按用途编排的索引，`skills-index.json` 记录原始描述、来源版本、路径、许可证、哈希、调用策略和依赖。索引里的命令是说明中提及的工具，实际前置条件由具体工作流决定。
-- 备份位于 `%USERPROFILE%\.codex\backups\personal-skills\20261129-113524`，其中 `backup-manifest.json` 记录每个备份文件的 SHA-256。
-- Codex 安装副本写到用户的插件缓存。源目录是维护位置。跨 Skill 依赖沿用已安装的目标，例如 `loop-me` 和 `writing-fragments` 使用 `grilling`。
+在 Windows 上安装 Microsoft Store 版 ChatGPT／Codex 和 Python 3.11 或更新版本。在仓库根目录用 Windows PowerShell 运行以下命令，安装 Python 依赖、核对本机构建的挂载资格，并生成日用启动器。
 
-## 开发入口
+```powershell
+python -m pip install PyYAML
+& .\control-panel\native-prototype\Launch.ps1 -MountStatus
+& .\control-panel\native-prototype\Build-Launcher.ps1
+```
 
-实际项目根目录是 `%USERPROFILE%\Documents\Codex\codex-skills-marketplace`。两条开发聊天共用这个本地 Git 工作树。工作目录和分工见 [开发交接](HANDOFF.md)，原生适配状态见 [兼容性记录](COMPATIBILITY.md)，变更见 [变更日志](CHANGELOG.md)。
+从 `dist/PersonalSkillsLauncher.exe` 启动。快捷方式接入、恢复及隔离验收见 [Windows 安装说明](SHARE-WINDOWS.md)。各构建通过的能力见 [兼容性记录](COMPATIBILITY.md)。
 
-`skills-index.json` 是本机生成的盘点，包含已安装 Skill 的绝对路径和验证元数据。现有加载器会原位读取该文件，因此保留本机副本并由 `.gitignore` 排除。若从干净检出启动原生加载器，先把对应机器的盘点放回项目根目录。偏好、审计、安装缓存与本地构建留在各自原目录。
+## 仓库结构
+
+| 路径 | 用途 |
+| --- | --- |
+| `control-panel/native-prototype/` | Windows 启动与兼容检查、原生工具栏和相应回归测试 |
+| `control-panel/` | Skill 目录、项目与聊天偏好、App Server 及调用记录 |
+| `control-panel/injector-prototype/` 与 `control-panel/woodfish/` | 本地浏览器测试宿主和历史界面参考 |
+| `plugins/` 与 `SKILLS.md` | 六个插件的源文件，以及 2026-11-29 的分类盘点 |
+
+日用模式可直接扫描本机和项目中的 Skill。本机可选的 `skills-index.json` 提供既有分类和来源补充，部分静态布局测试也会读取它。该文件含本机绝对路径，与运行数据 `control-panel/data/`、构建结果 `dist/` 及本地验收材料 `work/`、`outputs/` 一同由 Git 忽略。
+
+## 本地验证
+
+在仓库根目录运行以下回归。这些测试使用临时资料和夹具。
+
+```powershell
+python -B -m unittest discover -s control-panel -p test_native_panel.py
+python -B -m unittest discover -s control-panel/native-prototype -p test_loader.py
+& .\control-panel\native-prototype\test_startup_recovery.ps1
+```
+
+实窗验证、变更和项目交接分别见 [原生加载器说明](control-panel/native-prototype/README.md)、[变更日志](CHANGELOG.md) 和 [开发交接](HANDOFF.md)。
+
+## 维护保留的插件源
+
+六个插件源保留 Learning、Development、Research、Office、Design 和 Management 分类。使用打包插件时，在用户目录的 `.agents/plugins/marketplace.json` 登记对应源路径。插件实际安装到本机缓存。跨 Skill 依赖沿用已安装的目标，例如 `loop-me` 和 `writing-fragments` 使用 `grilling`。
 
 ## 新增、更新与移除
 
@@ -24,8 +50,10 @@
 
 ## 回退已迁移的入口
 
+本机日用配置已切回这 10 个 Skill 的独立入口，六个自建插件已在 Codex 配置中停用。市场清单、插件源和缓存保留，可按需恢复打包版。本机索引可补充工具栏的分类。
+
 在 `%USERPROFILE%\.codex\config.toml` 里移除对应原路径的 `[[skills.config]]` 停用项，或通过 Codex 将该绝对路径重新启用。回退单个 Skill 时，按索引中的 `installed_entry.path` 停用对应插件副本。回退整个插件时，确认其中各原入口可选后，通过 Codex 插件目录卸载它。整套回退时只需要处理 `personal-skills` 的六项和本次迁移的路径。备份用于比对与恢复需要的片段，避免覆盖之后的其他配置改动。
 
-自动选择依赖模型与请求匹配。原本仅手动调用的 Skill 仍只提供主动选择。`software-factory` 的原始指令声明手动调用，插件版另附 Codex 对应的调用策略文件。
+自动选择依赖模型与请求匹配。Codex 通过 Skill 目录中的 `agents/openai.yaml` 读取 `policy.allow_implicit_invocation`。`software-factory` 的独立版已补齐这项配置，继续仅支持显式调用。
 
 [官方本地市场说明](https://developers.openai.com/plugins/build/plugins#build-your-own-curated-plugin-list) · [官方 Skill 启停说明](https://learn.chatgpt.com/docs/build-skills#enable-or-disable-local-codex-skills)

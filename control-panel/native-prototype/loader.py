@@ -3,12 +3,14 @@
 from contextlib import ExitStack, contextmanager
 import argparse
 from base64 import b64decode
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
 from queue import Empty, Queue
 import re
 from secrets import token_hex
+from socket import create_connection
 import subprocess
 import sys
 from tempfile import NamedTemporaryFile, TemporaryDirectory
@@ -17,8 +19,15 @@ from time import monotonic, sleep
 import tomllib
 from urllib.parse import urlsplit
 
+import mount_state
 
-SUPPORTED_BUILD = "26.1120.6357.0"
+
+ROOT = Path(__file__).resolve().parent
+CAPABILITIES = ("mount", "session", "draft", "audit")
+SCHEMA_TYPES = {
+    "v1": ("Initialize",),
+    "v2": ("ThreadList", "ThreadRead", "ThreadTurnsList", "SkillsList"),
+}
 MAIN_WINDOW = "app://-/index.html"
 WORLD = "personal-skills-native-prototype"
 THREAD = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
@@ -28,37 +37,138 @@ class ProbeError(RuntimeError):
     pass
 
 
-def desktop_executable():
-    # Read only the registered package and accept precisely the inspected build.
-    script = r"""
-    $ErrorActionPreference = 'Stop'
-    Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1')
-    $package = @(Get-AppxPackage -Name OpenAI.Codex)
-    if ($package.Length -ne 1) { throw 'Expected one registered Codex package' }
-    $exe = Join-Path $package[0].InstallLocation 'app\ChatGPT.exe'
-    $signature = Get-AuthenticodeSignature -LiteralPath $exe
-    $trusted = $signature.Status -eq 'Valid' -and
-        $signature.SignerCertificate.GetNameInfo(
-            [Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false
-        ) -eq 'OpenAI OpCo, LLC'
-    @{build = $package[0].Version.ToString(); path = $exe; trusted = $trusted} |
-        ConvertTo-Json -Compress
-    """
+def desktop_package(expected=None):
+    powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
     try:
         result = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
-            check=True, capture_output=True, encoding="ascii", errors="replace", timeout=25,
+            [str(powershell), "-NoProfile", "-NonInteractive", "-File", str(ROOT / "Get-HostPackage.ps1")],
+            check=True, capture_output=True, encoding="utf-8", errors="replace", timeout=25,
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
         package = json.loads(result.stdout)
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
-        raise ProbeError("无法读取 Windows 注册的 Codex 安装。") from exc
-    if package["build"] != SUPPORTED_BUILD or not package["trusted"]:
-        raise ProbeError("Codex 构建或发布者与原型的验证范围不符。")
+        raise ProbeError("无法核对 Windows 注册的 Codex 包及签名。") from exc
+    if expected is not None and package["fullName"] != expected:
+        raise ProbeError("Codex 安装包已变化，请重新启动加载器。")
     exe = Path(package["path"])
-    if not exe.is_file() or not exe.is_absolute():
+    if not exe.is_absolute() or not exe.is_file():
         raise ProbeError("找不到注册的 Codex 可执行文件。")
-    return exe
+    return package
+
+
+def manifest_builds():
+    try:
+        registry = json.loads((ROOT / "compatibility.json").read_text(encoding="utf-8"))
+        if registry["schema"] != 1 or not isinstance(registry["builds"], dict):
+            raise ValueError
+        return registry["builds"]
+    except (ValueError, OSError, KeyError, TypeError) as exc:
+        raise ProbeError("原生构建兼容性记录无效。") from exc
+
+
+def verified_capabilities(build):
+    features = manifest_builds().get(build)
+    if not isinstance(features, dict) or any(type(features.get(name)) is not bool for name in CAPABILITIES):
+        raise ProbeError("此构建的原生工具栏待验收。")
+    if not features["mount"]:
+        raise ProbeError("此构建的原生工具栏已停用。")
+    if (features["draft"] or features["audit"]) and not features["session"]:
+        raise ProbeError("原生草稿和审计能力都要求已验收的会话桥。")
+    verified = {name: features[name] for name in CAPABILITIES}
+    if "nameDraft" in features:
+        if type(features["nameDraft"]) is not bool or features["nameDraft"] and not features["draft"]:
+            raise ProbeError("按名称填入需要已验收的草稿能力。")
+        verified["nameDraft"] = features["nameDraft"]
+    if "pickerDraft" in features:
+        if type(features["pickerDraft"]) is not bool or features["pickerDraft"] and not verified.get("nameDraft"):
+            raise ProbeError("原生选择器需要已验收的文本草稿能力。")
+        verified["pickerDraft"] = features["pickerDraft"]
+    return verified
+
+
+def mount_binding(package, toolbar):
+    base = Path(__file__).resolve().parent
+    sources = [base / name for name in ("loader.py", "mount_state.py", "acceptance.py")]
+    sources.extend(base.parent / name for name in
+                   ("native_panel.py", "runtime.py", "catalog.py", "client_view.py", "controller.py", "native.py"))
+    return mount_state.identity(package, b"\0".join(path.read_bytes() for path in sources), toolbar)
+
+
+def mount_receipt_root():
+    return ROOT.parent / "data" / "native-mount"
+
+
+def mount_status(package, toolbar):
+    build = package["build"]
+    if build in manifest_builds():
+        try:
+            features = verified_capabilities(build)
+        except ProbeError as exc:
+            return {"build": build, "nativeEligible": False, "shouldProbe": False, "reason": str(exc)}
+        return {"build": build, "nativeEligible": True, "shouldProbe": False, "capabilities": features}
+
+    root = mount_receipt_root()
+    binding = mount_binding(package, toolbar)
+    attempt = mount_state.local_attempt(root, binding)
+    profile = mount_state.local_root()
+    sending_allowed = mount_state.test_message_allowed(profile)
+    if attempt and attempt.get("registered") is True and mount_state.mount_passed(attempt.get("evidence")):
+        evidence = attempt["evidence"]
+        return {"build": build, "nativeEligible": True, "shouldProbe": False,
+                "automatic": True, "capabilities": mount_state.acceptance_capabilities(evidence),
+                "testMessageAuthorized": sending_allowed, "acceptance": evidence.get("acceptance")}
+    prepared = (mount_state.ready(root) and mount_state.directory_is_local(profile.parent)
+                and mount_state.directory_is_local(profile))
+    evidence = attempt.get("evidence") if attempt else None
+    return {"build": build, "nativeEligible": False, "shouldProbe": prepared and attempt is None,
+            "profilePrepared": prepared, "lastAttempt": evidence.get("state") if isinstance(evidence, dict) else None,
+            "reason": "此构建的原生工具栏待验收。"}
+
+
+def protocol_fingerprints(folder):
+    fingerprints = {}
+    for protocol, methods in SCHEMA_TYPES.items():
+        for method in methods:
+            for kind in ("Params", "Response"):
+                path = folder / protocol / f"{method}{kind}.json"
+                name = f"{protocol}/{path.name}"
+                if not path.is_file():
+                    fingerprints[name] = None
+                    continue
+                schema = json.loads(path.read_text(encoding="utf-8"))
+                encoded = json.dumps(schema, ensure_ascii=False, sort_keys=True).encode("utf-8")
+                fingerprints[name] = sha256(encoded).hexdigest()
+    return fingerprints
+
+
+def compatibility_diagnostics(package, directory, baseline):
+    build = package["build"]
+    result = {"build": build, "state": "diagnostic", "signatureVerified": True,
+              "nativeEligible": False}
+    result.update(mount_status(package, (ROOT / "toolbar.js").read_bytes()))
+    cli = Path(package["path"]).parent / "resources" / "codex.exe"
+    environment = test_profile_env(directory)
+
+    def call_cli(*arguments):
+        return subprocess.run([str(cli), *arguments], env=environment, cwd=directory,
+                              capture_output=True, encoding="utf-8", errors="replace",
+                              check=True, timeout=25, creationflags=subprocess.CREATE_NO_WINDOW).stdout
+
+    try:
+        result["cli"] = call_cli("--version").strip()
+        schema = directory / "schema"
+        call_cli("app-server", "generate-json-schema", "--experimental", "--out", str(schema))
+        result["protocol"] = protocol_fingerprints(schema)
+        if baseline is not None:
+            if not baseline.is_dir():
+                raise ProbeError("指定的协议基线目录不存在。")
+            previous = protocol_fingerprints(baseline)
+            result["protocolChanged"] = [name for name, digest in result["protocol"].items()
+                                         if previous[name] != digest]
+    except (ValueError, OSError, subprocess.SubprocessError, ProbeError) as exc:
+        result["schemaError"] = ("随包 CLI 或协议导出失败。"
+                                 if isinstance(exc, subprocess.SubprocessError) else str(exc))
+    return result
 
 
 def test_profile_env(directory):
@@ -138,13 +248,18 @@ class DevToolsPipe:
 
 
 @contextmanager
-def launch_test_desktop(exe, directory, *, daily=False, prepare=None, reopen=None, proxy_port=None):
+def launch_test_desktop(exe, directory, *, daily=False, prepare=None, reopen=None, proxy_port=None,
+                        progress=None, profile=None):
     import _winapi
     import msvcrt
 
     if daily:
         env = {key: value for key, value in os.environ.items()
                if not key.upper().startswith(("CODEX_", "OPENAI_", "CHATGPT_"))}
+    elif profile is not None:
+        env = test_profile_process_env(profile)
+        (directory / "temp").mkdir(exist_ok=True)
+        env.update(TEMP=str(directory / "temp"), TMP=str(directory / "temp"))
     else:
         env = test_profile_env(directory)
     if prepare is not None:
@@ -179,17 +294,79 @@ def launch_test_desktop(exe, directory, *, daily=False, prepare=None, reopen=Non
     writer = msvcrt.open_osfhandle(launcher_writer, os.O_WRONLY | flags)
     reader = msvcrt.open_osfhandle(launcher_reader, os.O_RDONLY | flags)
     pipe = DevToolsPipe(reader, writer, process)
+    pipe.native_ready = False
     try:
         yield pipe
+    except Exception as exc:
+        if daily and progress is not None:
+            report = {"phase": "native-fallback", "clientPid": process.pid,
+                      "nativeReady": pipe.native_ready,
+                      "reason": str(exc) if isinstance(exc, ProbeError) else "原生工具栏适配失败。"}
+            write_progress(progress, report)
+        raise
     finally:
-        os.close(writer)
+        close_devtools_pipe(pipe, daily)
+
+
+def close_devtools_pipe(pipe, daily):
+    if daily:
+        # Keep the pipe alive until the user's client exits normally.
+        pipe.process.wait()
+    os.close(pipe.writer)
+    if not daily:
         try:
-            process.wait(timeout=7)
+            pipe.process.wait(timeout=7)
         except subprocess.TimeoutExpired:
-            # This handle belongs to the disposable child launched by this loader.
-            process.terminate()
+            pipe.process.terminate()  # This child owns a disposable test profile.
+            pipe.process.wait(timeout=5)
+    pipe.thread.join(timeout=1)
+
+
+def probe_plain_window(exe, directory, *, wait, proxy_port=None):
+    import ctypes
+    from ctypes import wintypes
+
+    env = test_profile_env(directory)
+    command = [str(exe), f"--user-data-dir={env['CODEX_ELECTRON_USER_DATA_PATH']}"]
+    if proxy_port is not None:
+        command.append(f"--proxy-server=http://127.0.0.1:{proxy_port}")
+    process = subprocess.Popen(command, cwd=directory, env=env, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    user = ctypes.windll.user32
+    callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user.EnumWindows.argtypes = (callback_type, wintypes.LPARAM)
+    user.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
+    user.IsWindowVisible.argtypes = (wintypes.HWND,)
+    user.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+    window = None
+
+    @callback_type
+    def find_window(hwnd, _):
+        nonlocal window
+        pid = wintypes.DWORD()
+        user.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value == process.pid and user.IsWindowVisible(hwnd):
+            window = hwnd
+            return False
+        return True
+
+    try:
+        deadline = monotonic() + wait
+        while process.poll() is None and monotonic() < deadline:
+            user.EnumWindows(find_window, 0)
+            if window:
+                return {"state": "plain-window", "visibleWindow": True, "clientPid": process.pid,
+                        "isolated": True, "proxyPort": proxy_port, "debugPipe": False}
+            sleep(0.25)
+        raise ProbeError("隔离资料下的普通 Codex 未出现可见窗口。")
+    finally:
+        if window and process.poll() is None:
+            user.PostMessageW(window, 0x0010, 0, 0)  # WM_CLOSE
+        try:
             process.wait(timeout=5)
-        pipe.thread.join(timeout=1)
+        except subprocess.TimeoutExpired:
+            process.terminate()  # This child owns a disposable test profile.
+            process.wait(timeout=5)
 
 
 def main_window(pipe, timeout=38):
@@ -366,8 +543,72 @@ def toolbar_api(pipe, session, context, method, *args, await_promise=False):
                     await_promise=await_promise)
 
 
+def toolbar_script(source, serialized_index, integrated, features):
+    return (source.replace("__PERSONAL_SKILLS_INDEX__", serialized_index)
+            .replace("__PERSONAL_SKILLS_BRIDGE__", json.dumps(integrated))
+            .replace("__PERSONAL_SKILLS_FEATURES__", json.dumps(features)))
+
+
+def toolbar_revision(path):
+    info = path.stat()
+    return info.st_mtime_ns, info.st_size
+
+
+def replace_toolbar(pipe, session, context, install, candidate):
+    # Chromium parses both scripts before the existing toolbar is touched.
+    expression = """(() => {
+        const active = globalThis.__personalSkillsPrototype;
+        const saved = active?.reloadState();
+        if (!saved || active.inspect().state !== "mounted") return "deferred";
+        const previous = () => """ + install + """
+        const next = () => """ + candidate + """
+        function mount(load) {
+            const layout = load();
+            const replacement = globalThis.__personalSkillsPrototype;
+            if (layout?.state !== "mounted" || layout.buttons !== 6 || !layout.aboveComposer ||
+                !["getRequest", "setView", "appendDraft", "reloadState", "dispose"]
+                    .every(name => typeof replacement?.[name] === "function") ||
+                replacement.restoreReloadState?.(saved) !== true) {
+                throw new Error("Toolbar replacement failed validation");
+            }
+        }
+        if (!active.dispose()) return "deferred";
+        try {
+            mount(next);
+            return "reloaded";
+        } catch {
+            globalThis.__personalSkillsPrototype?.dispose?.();
+            mount(previous);
+            return "restored";
+        }
+    })()"""
+    return evaluate(pipe, session, context, expression)
+
+
+def reload_toolbar(pipe, session, context, path, revision, install, features):
+    try:
+        modified = toolbar_revision(path)
+        if modified == revision:
+            return revision, install, None
+        candidate = toolbar_script(path.read_text(encoding="utf-8"), "{}", True, features)
+        if toolbar_revision(path) != modified:
+            return revision, install, None
+    except (OSError, UnicodeError):
+        return revision, install, None
+    if candidate == install:
+        return modified, install, None
+    try:
+        outcome = replace_toolbar(pipe, session, context, install, candidate)
+    except ProbeError:
+        outcome = "rejected"
+    if outcome == "deferred":
+        return revision, install, None
+    return modified, candidate if outcome == "reloaded" else install, outcome
+
+
 def run_linked(pipe, target, session, context, install, directory, *, cli_executable, hold, daily, result,
-               events=None, progress=None, reopen=None):
+               features, events=None, audit_status=None, progress=None, reopen=None, source_path=None,
+               source_revision=None):
     panel_dir = Path(__file__).resolve().parents[1]
     sys.path.insert(0, str(panel_dir))
     from native_panel import NativePanel
@@ -378,7 +619,10 @@ def run_linked(pipe, target, session, context, install, directory, *, cli_execut
     child_env = None if daily else {**test_profile_process_env(directory), "CODEX_HOME": str(profile_config)}
     panel = NativePanel(panel_dir / "data" if daily else directory / "preferences",
                         profile_config, cli_executable=cli_executable, process_env=child_env,
-                        user_root=None if daily else directory, audit_enabled=events is not None)
+                        user_root=None if daily else directory, audit_enabled=events is not None,
+                        audit_status=audit_status,
+                        name_references=features.get("nameDraft", False),
+                        picker_references=features.get("pickerDraft", False))
     deadline = float("inf") if daily else monotonic() + hold
     applied = None
     sessions_seen = set()
@@ -386,6 +630,8 @@ def run_linked(pipe, target, session, context, install, directory, *, cli_execut
     known_runtime_ids = set()
     recorded = set()
     reported = None
+    invalid_layout_since = None
+    next_source_check = monotonic() + 1
 
     def drain_runtime_events():
         if events is None:
@@ -395,8 +641,8 @@ def run_linked(pipe, target, session, context, install, directory, *, cli_execut
                 event = events.get_nowait()
             except Empty:
                 return
-            key = tuple(event[name] for name in
-                        ("conversation.id", "turn.id", "skill.name", "skill.invocation_type"))
+            key = (event["conversation.id"], event["turn.id"], event["skill.name"],
+                   event["skill.invocation_type"], event.get("skill.plugin_id"))
             if key[0] in known_runtime_ids and key not in recorded:
                 panel.view.preferences.record(event)
                 recorded.add(key)
@@ -430,11 +676,18 @@ def run_linked(pipe, target, session, context, install, directory, *, cli_execut
                 if progress is not None:
                     write_progress(progress, {"phase": "toolbar-stopped", "removed": result["removed"],
                                               "clientRunning": pipe.process.poll() is None})
-                if daily:
-                    while pipe.process.poll() is None:
-                        sleep(0.5)
                 return
-            observation = message.get("context")
+            layout = message.get("layout") or {}
+            invalid = (layout.get("state") in {"ambiguous-composer", "unexpected-composer",
+                                               "unexpected-layout", "foreign-toolbar"}
+                       or layout.get("state") == "mounted" and not layout.get("aboveComposer"))
+            if invalid:
+                invalid_layout_since = invalid_layout_since or monotonic()
+                if monotonic() - invalid_layout_since >= 1:
+                    raise ProbeError("原生输入框布局已变化，工具栏已停用。")
+            else:
+                invalid_layout_since = None
+            observation = message.get("context") if features["session"] and not invalid else None
             owner = message.get("owner", "project")
             pending = message.get("request")
             panel.observe(observation)
@@ -443,6 +696,8 @@ def run_linked(pipe, target, session, context, install, directory, *, cli_execut
             note = None
             if pending is not None:
                 try:
+                    if pending.get("action") in {"invoke", "prepare"} and not features["draft"]:
+                        raise Blocked("此构建的原生 Skill 草稿待验收。")
                     reply = panel.dispatch(observation, pending)
                     note = reply.get("message")
                     if "draft" in reply:
@@ -463,6 +718,15 @@ def run_linked(pipe, target, session, context, install, directory, *, cli_execut
             if panel.project is not None:
                 projects_seen.add(panel.project)
                 sessions_seen.add(panel.thread)
+            if source_path is not None and layout.get("state") == "mounted" and monotonic() >= next_source_check:
+                next_source_check = monotonic() + 1
+                source_revision, install, outcome = reload_toolbar(
+                    pipe, session, context, source_path, source_revision, install, features)
+                if outcome:
+                    result["toolbarReload"] = outcome
+                    result["toolbarReloads"] = result.get("toolbarReloads", 0) + int(outcome == "reloaded")
+                    if outcome in {"reloaded", "restored"}:
+                        applied = None
             result.update(backend={"skills": len(current["skills"]), "projects": len(projects_seen),
                                    "sessions": len(sessions_seen), "status": current["status"],
                                    "observedCalls": len(recorded), "auditEnabled": current["auditEnabled"],
@@ -476,9 +740,10 @@ def run_linked(pipe, target, session, context, install, directory, *, cli_execut
                     from catalog import path_key
                     project_has_settings = bool(panel.view.preferences.baseline.get("project_profiles", {})
                                                 .get("local:" + path_key(panel.project)))
-                summary = {"phase": "backend-ready", "build": SUPPORTED_BUILD, "daily": daily,
+                summary = {"phase": "backend-ready", "build": result["build"], "daily": daily,
                            "clientPid": pipe.process.pid, "buttons": result.get("buttons"),
                            "aboveComposer": result.get("aboveComposer"), "hasScope": bool(current["scope"]),
+                           "toolbarReload": result.get("toolbarReload"), "toolbarReloads": result.get("toolbarReloads", 0),
                            "expectedChatRestored": panel.thread == reopen if reopen is not None else None,
                            "savedProjectProfilePresent": project_has_settings, "mode": current["mode"],
                            "selected": len(current["selected"]), **result["backend"]}
@@ -488,24 +753,32 @@ def run_linked(pipe, target, session, context, install, directory, *, cli_execut
     except KeyboardInterrupt:
         pass
     finally:
+        panel.close()
         drain_runtime_events()
         if "backend" in result:
             result["backend"]["observedCalls"] = len(recorded)
         if "removed" not in result:
             if pipe.process.poll() is None:
-                result["removed"] = bool(toolbar_api(pipe, session, context, "dispose"))
+                try:
+                    result["removed"] = bool(toolbar_api(pipe, session, context, "dispose"))
+                except ProbeError:
+                    result["removed"] = False
             else:
                 result["removed"] = True
 
 
 def write_progress(progress, record):
     pending_report = progress.with_suffix(".tmp")
-    pending_report.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
-    try:
-        os.replace(pending_report, progress)
-    except PermissionError:
-        return False
-    return True
+    pending_report.write_text(json.dumps({"loaderPid": os.getpid(), **record}, ensure_ascii=False),
+                              encoding="utf-8")
+    for _ in range(5):
+        try:
+            os.replace(pending_report, progress)
+        except PermissionError:
+            sleep(0.05)
+        else:
+            return True
+    return False
 
 
 def skill_audit_config(url):
@@ -527,20 +800,51 @@ def replace_audit_config(config, before, after):
         temp.unlink(missing_ok=True)
 
 
+def skill_audit_block(url, contents):
+    block = ("\n\n# Personal Skills local Skill audit\n" + skill_audit_config(url)
+             + "# End Personal Skills local Skill audit\n").encode("utf-8")
+    return block.replace(b"\n", b"\r\n") if b"\r\n" in contents else block
+
+
+def without_inactive_skill_audit(contents, settings):
+    otel = settings["otel"]
+    exporter = otel.get("exporter") if isinstance(otel, dict) else None
+    http = exporter.get("otlp-http") if isinstance(exporter, dict) else None
+    url = http.get("endpoint") if isinstance(http, dict) else None
+    if not isinstance(url, str) or not re.fullmatch(
+            r"http://127\.0\.0\.1:[0-9]{1,5}/personal-skills-[0-9a-f]{32}/v1/logs", url):
+        return contents
+    block = skill_audit_block(url, contents)
+    if contents.count(block) != 1 or otel != tomllib.loads(skill_audit_config(url))["otel"]:
+        return contents
+    try:
+        port = urlsplit(url).port
+        if port:
+            with create_connection(("127.0.0.1", port), timeout=0.2):
+                pass
+    except ConnectionRefusedError:
+        # An interrupted loader can leave its own block behind after the collector stops.
+        return contents.replace(block, b"", 1)
+    except (OSError, ValueError):
+        pass
+    return contents
+
+
 @contextmanager
-def temporary_skill_audit(config, url):
+def temporary_skill_audit(config, url, *, recover_inactive=False):
     original = config.read_bytes()
     try:
         settings = tomllib.loads(original.decode("utf-8-sig"))
     except (ValueError, UnicodeError) as exc:
         raise ProbeError("无法读取 Codex 配置以启用本地 Skill 审计。") from exc
+    baseline = original
     if "otel" in settings:
-        raise ProbeError("Codex 已有遥测配置，请先核对其设置再启用本地 Skill 审计。")
-    block = ("\n\n# Personal Skills local Skill audit\n" + skill_audit_config(url)
-             + "# End Personal Skills local Skill audit\n").encode("utf-8")
-    if b"\r\n" in original:
-        block = block.replace(b"\n", b"\r\n")
-    replace_audit_config(config, original, original + block)
+        if recover_inactive:
+            baseline = without_inactive_skill_audit(original, settings)
+        if baseline == original:
+            raise ProbeError("Codex 已有遥测配置，本次跳过工具栏采集。")
+    block = skill_audit_block(url, original)
+    replace_audit_config(config, original, baseline + block)
     try:
         yield
     finally:
@@ -551,48 +855,162 @@ def temporary_skill_audit(config, url):
             raise ProbeError("临时 Skill 审计配置已被改写。请从 Codex 配置中移除该本地 OTLP 地址。")
 
 
-def run(directory, *, probe=False, screenshot=None, hold=8, wait=15, integrated=False, daily=False,
-        progress=None, reopen=None, proxy_port=None, observe_skills=False):
-    exe = desktop_executable()
+def start_daily_audit(stack, config, open_collector):
+    with ExitStack() as audit:
+        try:
+            url, events = audit.enter_context(open_collector)
+            audit.enter_context(temporary_skill_audit(config, url, recover_inactive=True))
+        except ProbeError as exc:
+            return None, str(exc)
+        except OSError:
+            return None, "本次无法开启本地 Skill 调用事件采集。"
+        stack.enter_context(audit.pop_all())
+        return events, None
+
+
+def check_mount_interaction(pipe, session, context, install, mounted):
+    skills = [{"id": name, "name": "mount-check-" + name, "category": name, "available": True}
+              for name in mount_state.CATEGORIES]
+    if not toolbar_api(pipe, session, context, "setView", {"skills": skills, "selected": [],
+                                                            "owner": "project"}, None):
+        raise ProbeError("隔离工具栏目录未就绪。")
+    if evaluate(pipe, session, context, install) != mounted:
+        raise ProbeError("重复加载时工具栏状态变化。")
+    hit_check = """(() => {
+        const host = document.querySelector("[data-personal-skills-native-toolbar]");
+        const buttons = [...(host?.shadowRoot.querySelectorAll("nav button[data-category]") ?? [])];
+        return buttons.length === 6 && buttons.every(button => {
+            const r = button.getBoundingClientRect();
+            return r.width > 0 && r.height > 0 &&
+                document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) === host;
+        });
+    })()"""
+    # Codex can render the composer under its startup overlay before it accepts input.
+    deadline = monotonic() + 8
+    hit_targets = evaluate(pipe, session, context, hit_check)
+    while not hit_targets and monotonic() < deadline:
+        sleep(0.2)
+        hit_targets = evaluate(pipe, session, context, hit_check)
+    checks = evaluate(pipe, session, context, """(() => {
+        const marker = "[data-personal-skills-native-toolbar]";
+        const node = document.querySelector(marker);
+        const shadow = node.shadowRoot;
+        const buttons = [...shadow.querySelectorAll("nav button[data-category]")];
+        const list = shadow.querySelector("ul");
+        const labels = () => [...list.querySelectorAll(".skill .skill-title")].map(label => label.textContent);
+        const categories = [];
+        let collapsedLists = true;
+        for (const button of buttons) {
+            const category = button.dataset.category;
+            button.click();
+            const values = labels();
+            if (!list.hidden && button.getAttribute("aria-pressed") === "true" &&
+                    values.length === 1 && values[0] === "mount-check-" + category) categories.push(category);
+            button.click();
+            collapsedLists &&= list.hidden && button.getAttribute("aria-pressed") === "false";
+        }
+        const input = shadow.querySelector('input[type="search"]');
+        const selected = "mount-check-Learning";
+        input.value = selected;
+        input.dispatchEvent(new Event("input", {bubbles: true}));
+        const results = labels();
+        const search = !list.hidden && results.length === 1 && results[0] === selected;
+        input.value = "";
+        input.dispatchEvent(new Event("input", {bubbles: true}));
+        return {categories, search, collapsedLists,
+                singleMount: document.querySelectorAll(marker).length === 1};
+    })()""")
+    return {"hitTargets": hit_targets, **checks}
+
+
+def run(directory, *, package, features, probe=False, candidate=False, screenshot=None, hold=8,
+        wait=15, integrated=False, daily=False, progress=None, reopen=None, proxy_port=None,
+        observe_skills=False, mount_check=False, profile=None, interactive=False,
+        toolbar_source=None, hot_reload=True, verify_acceptance=False, claim_test_message=None):
+    exe = Path(package["path"])
+    build = package["build"]
     with ExitStack() as stack:
         audit_events = None
+        audit_status = None
         prepare = None
-        if integrated and (not daily or observe_skills):
+        acceptance = None
+        fixtures_ready = False
+        if verify_acceptance:
+            if daily or not mount_check or profile != mount_state.local_root():
+                raise ProbeError("功能验收仅允许在已登记的隔离资料中运行。")
+            sys.path.insert(0, str(ROOT.parent))
+            from acceptance import Acceptance
+            from runtime import Blocked, collector
+
+            (directory / "temp").mkdir()
+            env = test_profile_process_env(profile)
+            env.update(TEMP=str(directory / "temp"), TMP=str(directory / "temp"))
+            acceptance = Acceptance(directory, profile, exe.parent / "resources" / "codex.exe", env)
+            stack.callback(acceptance.archive)
+            try:
+                fixtures_ready = acceptance.prepare()
+            except (Blocked, OSError, ValueError, KeyError, TypeError):
+                acceptance.checks["session"] = "fixture-setup-failed"
+            if fixtures_ready:
+                reopen = acceptance.threads[0]
+                features = {"mount": True, "session": True, "draft": True, "audit": False, "nameDraft": True}
+                if mount_state.test_message_allowed(profile):
+                    endpoint = f"/personal-skills-{token_hex(16)}/v1/logs"
+                    try:
+                        url, events = stack.enter_context(collector(endpoint_path=endpoint))
+                        stack.enter_context(temporary_skill_audit(profile / "codex-home" / "config.toml", url))
+                        audit_events = events
+                    except (ProbeError, OSError):
+                        pass
+        if integrated and features["audit"] and (not daily or observe_skills):
             sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
             from runtime import collector
             endpoint_path = f"/personal-skills-{token_hex(16)}/v1/logs"
-            url, audit_events = stack.enter_context(collector(endpoint_path=endpoint_path))
             if daily:
-                stack.enter_context(temporary_skill_audit(Path.home() / ".codex" / "config.toml", url))
+                audit_events, audit_status = start_daily_audit(
+                    stack, Path.home() / ".codex" / "config.toml", collector(endpoint_path=endpoint_path))
             else:
+                url, audit_events = stack.enter_context(collector(endpoint_path=endpoint_path))
+
                 def prepare():
                     config = directory / "codex-home" / "config.toml"
                     config.write_text(skill_audit_config(url), encoding="utf-8")
 
         pipe = stack.enter_context(launch_test_desktop(exe, directory, daily=daily, prepare=prepare,
-                                                       reopen=reopen, proxy_port=proxy_port))
+                                                       reopen=reopen, proxy_port=proxy_port, progress=progress,
+                                                       profile=profile))
         if progress is not None:
             write_progress(progress, {"phase": "client-started", "clientPid": pipe.process.pid,
-                                      "daily": daily, "build": SUPPORTED_BUILD})
+                                      "daily": daily, "build": build})
         version = pipe.call("Browser.getVersion", timeout=15)
         target = main_window(pipe)
         session = pipe.call("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]
         context = isolated_context(pipe, session)
-        if not probe:
+        if not probe and (not mount_check or interactive):
             try:
                 pipe.call("Page.bringToFront", session=session)
             except ProbeError:
                 pass
-        result = {"build": SUPPORTED_BUILD, "browser": version["product"], "mainWindow": True}
-        project = Path(__file__).resolve().parents[2]
-        source = Path(__file__).with_name("toolbar.js").read_text(encoding="utf-8")
-        index = {}
-        for skill in json.loads((project / "skills-index.json").read_text(encoding="utf-8"))["skills"]:
-            index.setdefault(skill["category"], set()).add(skill["name"])
-        serialized = json.dumps({category: sorted(names, key=str.casefold)
-                                 for category, names in index.items()})
-        install = (source.replace("__PERSONAL_SKILLS_INDEX__", serialized)
-                   .replace("__PERSONAL_SKILLS_BRIDGE__", "true" if integrated else "false"))
+        result = {"build": build, "browser": version["product"], "mainWindow": True,
+                  "candidate": candidate, "mode": "read-only-probe" if probe else "native"}
+        if acceptance is not None:
+            result["acceptance"] = acceptance.checks
+        if not probe:
+            source_path = ROOT / "toolbar.js"
+            source_revision = toolbar_revision(source_path) if daily and hot_reload else None
+            source = (source_path.read_text(encoding="utf-8") if toolbar_source is None
+                      else toolbar_source.decode("utf-8"))
+            index = {}
+            if not integrated:
+                for skill in json.loads((ROOT.parents[1] / "skills-index.json").read_text(encoding="utf-8"))["skills"]:
+                    index.setdefault(skill["category"], set()).add(skill["name"])
+            serialized = json.dumps({category: sorted(names, key=str.casefold) for category, names in index.items()})
+            install = toolbar_script(source, serialized, integrated, features)
+            result["testCapabilities" if candidate or mount_check else "capabilities"] = features
+            if observe_skills and audit_events is None:
+                audit_status = audit_status or "此构建的调用事件采集待验收。"
+            if audit_status:
+                result["auditStatus"] = audit_status
         page_status = """(() => ({
                 body: !!document.body,
                 visibility: document.visibilityState,
@@ -621,7 +1039,7 @@ def run(directory, *, probe=False, screenshot=None, hold=8, wait=15, integrated=
                     })["sessionId"]
                 context = isolated_context(pipe, session)
                 continue
-            if page["body"] and (page["visibleRoots"] or probe):
+            if page["body"] and (page["visibleRoots"] or probe and page["rendered"]):
                 break
             sleep(0.25)
         if page is None:
@@ -631,21 +1049,49 @@ def run(directory, *, probe=False, screenshot=None, hold=8, wait=15, integrated=
         result["window"] = {key: page[key] for key in ("visibility", "viewport", "rendered", "composerRoots")}
         if probe:
             return result
-        if not page["visibleRoots"]:
+        if mount_check:
+            result["isolatedProcess"] = profile is not None and not daily and pipe.process.poll() is None
+        if not page["visibleRoots"] or mount_check and page["signInVisible"]:
             result["state"] = "sign-in-required" if page["signInVisible"] else "waiting-for-composer"
+            if daily:
+                raise ProbeError("未找到就绪的原生输入框。")
             return result
 
         try:
             mounted = evaluate(pipe, session, context, install)
             result.update(mounted)
             if mounted != {"state": "mounted", "buttons": 6, "aboveComposer": True}:
+                if daily:
+                    raise ProbeError("原生工具栏未通过挂载和位置检查。")
+                return result
+            pipe.native_ready = True
+
+            if mount_check:
+                result["mountChecks"] = check_mount_interaction(pipe, session, context, install, mounted)
+                if fixtures_ready:
+                    try:
+                        acceptance.verify(
+                            lambda expression: evaluate(pipe, session, context, expression),
+                            lambda method, *args, **kwargs: toolbar_api(
+                                pipe, session, context, method, *args, **kwargs),
+                            audit_events, lambda: mount_state.test_message_allowed(profile), claim_test_message,
+                        )
+                    except (Blocked, ProbeError, OSError, ValueError, KeyError, TypeError):
+                        for check in ("session", "draft", "audit"):
+                            if acceptance.checks[check] == "pending":
+                                acceptance.checks[check] = "client-protocol-unverified"
+                                break
                 return result
 
             if integrated:
                 cli_executable = exe.parent / "resources" / "codex.exe"
                 run_linked(pipe, target, session, context, install, directory,
                            cli_executable=cli_executable, hold=hold, daily=daily,
-                           result=result, events=audit_events, progress=progress, reopen=reopen)
+                           result=result, features=features, events=audit_events, audit_status=audit_status,
+                           progress=progress, reopen=reopen,
+                           source_path=source_path if daily and hot_reload else None, source_revision=source_revision)
+                if daily and not result.get("removed") and pipe.process.poll() is None:
+                    raise ProbeError("原生工具栏未完成清理。")
                 return result
 
             # Verify safe idempotence and actual category behavior in the real page.
@@ -695,11 +1141,63 @@ def run(directory, *, probe=False, screenshot=None, hold=8, wait=15, integrated=
             sleep(hold)
             return result
         finally:
-            if "removed" not in result:
-                result["removed"] = evaluate(pipe, session, context,
+            if mount_check and pipe.process.poll() is None:
+                result["removed"] = evaluate(pipe, session, context, """(() => {
+                    const disposed = globalThis.__personalSkillsPrototype?.dispose();
+                    return disposed === true && !document.querySelector("[data-personal-skills-native-toolbar]") &&
+                        !globalThis.__personalSkillsPrototype;
+                })()""")
+            elif mount_check:
+                result["removed"] = False
+            elif "removed" not in result:
+                result["removed"] = pipe.process.poll() is not None or evaluate(pipe, session, context,
                     'globalThis.__personalSkillsPrototype?.dispose() ?? true')
                 if not result["removed"]:
                     raise ProbeError("工具栏节点未卸载。")
+
+
+def auto_mount_check(package, directory, *, wait, proxy_port, prepare, allow_send=False):
+    root = mount_state.local_root()
+    source_path = ROOT / "toolbar.js"
+    toolbar = source_path.read_bytes()
+    binding = mount_binding(package, toolbar)
+    with mount_state.isolated_profile(root):
+        if allow_send:
+            mount_state.allow_test_message(root)
+        if not prepare and not mount_status(package, toolbar)["shouldProbe"]:
+            return {"build": package["build"], "state": "mount-check-skipped"}
+        try:
+            result = run(directory, package=package, features=mount_state.MOUNT_ONLY, integrated=True,
+                         wait=wait, hold=0, proxy_port=proxy_port, mount_check=True, profile=root,
+                         interactive=prepare, toolbar_source=toolbar, verify_acceptance=True,
+                         claim_test_message=lambda: mount_state.claim_test_message(
+                             root, binding, explicit_retry=allow_send))
+            desktop_package(package["fullName"])
+            if mount_binding(package, source_path.read_bytes()) != binding:
+                raise ProbeError("验收期间加载器或工具栏发生变化。")
+            if result.get("state") == "mounted" and not mount_state.mount_passed(result):
+                result["state"] = "mount-check-failed"
+        except (ProbeError, OSError, ValueError, KeyError, TypeError) as exc:
+            result = {"state": "mount-check-failed", "reason": str(exc)}
+    return {"build": package["build"], "state": "mount-verified" if mount_state.mount_passed(result)
+            else result["state"], "identity": binding, "evidence": result}
+
+
+def finish_mount_check(package, report):
+    binding = mount_binding(package, (ROOT / "toolbar.js").read_bytes())
+    result = json.loads(report.read_text(encoding="utf-8"))
+    if not isinstance(result, dict) or result.get("identity") != binding:
+        raise ProbeError("当前安装包或工具栏与隔离验收结果不一致。")
+    evidence = result.get("evidence")
+    if not isinstance(evidence, dict):
+        raise ProbeError("隔离验收结果无效。")
+    root = mount_receipt_root()
+    mount_state.ensure_local_root(root)
+    passed = mount_state.mount_passed(evidence)
+    record = mount_state.save_attempt(root, binding, evidence, register=package["build"] not in manifest_builds())
+    state = "mount-verified" if passed else evidence.get("state", "mount-check-failed")
+    return {**result, "state": state, "registered": record["registered"],
+            "capabilities": mount_state.acceptance_capabilities(evidence) if passed else None}
 
 
 def main():
@@ -708,8 +1206,26 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--integrated", action="store_true", help="exercise the shared backend in the test window")
     parser.add_argument("--daily", action="store_true", help="use the usual profile after closing the usual window")
-    parser.add_argument("--observe-skills", action="store_true", help="temporarily collect local Skill events in daily mode")
+    audit_options = parser.add_mutually_exclusive_group()
+    audit_options.add_argument("--observe-skills", action="store_true", dest="observe_skills",
+                               help="collect local Skill events in daily mode (default)")
+    audit_options.add_argument("--no-skill-audit", action="store_false", dest="observe_skills",
+                               help="skip local Skill event collection in daily mode")
+    parser.set_defaults(observe_skills=None)
     parser.add_argument("--probe", action="store_true", help="inspect the isolated Codex main window without mounting")
+    parser.add_argument("--plain-probe", action="store_true", help="test an isolated ordinary Codex window")
+    parser.add_argument("--candidate", action="store_true", help="test native mounting in disposable client data")
+    parser.add_argument("--name-draft-candidate", action="store_true",
+                        help="test an exact Skill name in the isolated integrated candidate")
+    parser.add_argument("--diagnostics", action="store_true", help="inspect the signed package and bundled CLI")
+    parser.add_argument("--mount-status", action="store_true", help="read native mount approval")
+    parser.add_argument("--finish-mount", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--auto-mount", action="store_true", help="verify native mounting with enrolled isolated data")
+    parser.add_argument("--prepare-auto-mount", action="store_true", help="open isolated data for manual sign-in")
+    parser.add_argument("--allow-test-message", action="store_true",
+                        help="allow a fixed isolated test message on future compatibility checks")
+    parser.add_argument("--schema-baseline", type=Path, help="compare the CLI schema with a prior export")
+    parser.add_argument("--expected-package", help=argparse.SUPPRESS)
     parser.add_argument("--screenshot", type=Path, help="save only the toolbar and top edge of composer, without overwrite")
     parser.add_argument("--proxy-port", type=int, metavar="1-65535", help="use a local HTTP proxy for the desktop client")
     parser.add_argument("--reopen-thread", help=argparse.SUPPRESS)
@@ -718,26 +1234,81 @@ def main():
     parser.add_argument("--hold", type=int, choices=range(0, 601), metavar="0-600", default=8)
     parser.add_argument("--wait", type=int, choices=range(1, 601), metavar="1-600", default=20)
     args = parser.parse_args()
-    if args.observe_skills and not args.daily:
-        parser.error("--observe-skills requires --daily")
+    if args.allow_test_message and not args.prepare_auto_mount:
+        parser.error("--allow-test-message requires --prepare-auto-mount")
+    automatic_modes = (args.mount_status, args.auto_mount, args.prepare_auto_mount, args.finish_mount is not None)
+    if any(automatic_modes) and (sum(automatic_modes) != 1
+                      or args.probe or args.plain_probe or args.diagnostics or args.candidate
+                      or args.integrated or args.daily or args.screenshot):
+        parser.error("automatic mount modes use isolated data and are mutually exclusive")
+    if args.name_draft_candidate and not (args.candidate and args.integrated):
+        parser.error("--name-draft-candidate requires --candidate --integrated")
+    if args.observe_skills is not None and not args.daily:
+        parser.error("Skill audit options require --daily")
     if args.proxy_port is not None and not 1 <= args.proxy_port <= 65535:
         parser.error("--proxy-port must be between 1 and 65535")
     if args.reopen_thread and (not args.daily or not THREAD.fullmatch(args.reopen_thread)):
         parser.error("--reopen-thread requires --daily and a saved local chat UUID")
-    if args.probe and (args.integrated or args.daily):
-        parser.error("--probe cannot be combined with --integrated or --daily")
+    if args.schema_baseline is not None and not args.diagnostics:
+        parser.error("--schema-baseline requires --diagnostics")
+    if (args.diagnostics and (args.probe or args.plain_probe or args.daily or args.candidate or args.integrated)
+            or args.probe and args.plain_probe or args.daily and args.candidate
+            or (args.probe or args.plain_probe) and (args.integrated or args.daily or args.candidate or args.screenshot)):
+        parser.error("choose an isolated probe, an isolated candidate, or the daily launcher")
+    build = None
     with TemporaryDirectory(prefix="personal-skills-native-", ignore_cleanup_errors=True) as temp:
         try:
+            if args.daily and args.progress is not None:
+                write_progress(args.progress, {"phase": "worker-started"})
+            package = desktop_package(args.expected_package)
+            build = package["build"]
             if args.daily:
                 check_release_window()
-            result = run(Path(temp), probe=args.probe, screenshot=args.screenshot, hold=args.hold, wait=args.wait,
-                         integrated=args.integrated or args.daily, daily=args.daily, progress=args.progress,
-                         reopen=args.reopen_thread, proxy_port=args.proxy_port, observe_skills=args.observe_skills)
-        except (ProbeError, OSError) as exc:
-            result = {"build": SUPPORTED_BUILD, "state": "blocked", "reason": str(exc)}
+            if args.mount_status:
+                result = mount_status(package, (ROOT / "toolbar.js").read_bytes())
+            elif args.finish_mount is not None:
+                result = finish_mount_check(package, args.finish_mount)
+            elif args.auto_mount or args.prepare_auto_mount:
+                result = auto_mount_check(package, Path(temp), wait=args.wait, proxy_port=args.proxy_port,
+                                          prepare=args.prepare_auto_mount, allow_send=args.allow_test_message)
+            elif args.diagnostics:
+                result = compatibility_diagnostics(package, Path(temp), args.schema_baseline)
+            elif args.plain_probe:
+                result = probe_plain_window(Path(package["path"]), Path(temp), wait=args.wait, proxy_port=args.proxy_port)
+                result["build"] = build
+            else:
+                toolbar = None
+                hot_reload = True
+                if args.candidate:
+                    features = {name: True for name in CAPABILITIES}
+                elif args.probe:
+                    features = {}
+                elif args.daily and build not in manifest_builds():
+                    toolbar = (ROOT / "toolbar.js").read_bytes()
+                    status = mount_status(package, toolbar)
+                    if not status["nativeEligible"]:
+                        raise ProbeError(status["reason"])
+                    features = status["capabilities"]
+                    hot_reload = not status.get("automatic")
+                else:
+                    features = verified_capabilities(build)
+                if args.name_draft_candidate:
+                    features["nameDraft"] = True
+                result = run(Path(temp), package=package, features=features, probe=args.probe,
+                             candidate=args.candidate, screenshot=args.screenshot, hold=args.hold, wait=args.wait,
+                             integrated=args.integrated or args.daily, daily=args.daily, progress=args.progress,
+                             reopen=args.reopen_thread, proxy_port=args.proxy_port,
+                             observe_skills=args.daily and args.observe_skills is not False,
+                             toolbar_source=toolbar, hot_reload=hot_reload)
+        except (ProbeError, OSError, ValueError, KeyError, TypeError) as exc:
+            result = {"build": build, "state": "blocked", "reason": str(exc)}
             code = 2
         else:
-            code = 0 if args.probe or result.get("state") == "mounted" and result.get("aboveComposer") else 2
+            success = (args.probe or args.plain_probe or args.mount_status
+                       or args.diagnostics and "schemaError" not in result
+                       or result.get("state") in {"mount-verified", "mount-check-skipped"}
+                       or result.get("state") == "mounted" and result.get("aboveComposer"))
+            code = 0 if success else 2
         output = json.dumps(result, ensure_ascii=False, indent=2)
         if args.report:
             with args.report.open("x", encoding="utf-8") as file:

@@ -1,0 +1,31 @@
+$ErrorActionPreference = 'Stop'
+$location = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../dist'))
+$output = Join-Path $location 'PersonalSkillsLauncher.exe'
+$source = Join-Path $PSScriptRoot 'Launcher.cs'
+$compiler = Join-Path ([Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeDirectory()) 'csc.exe'
+if (![IO.File]::Exists($compiler)) {
+    $compiler = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+}
+if (![IO.File]::Exists($compiler)) {
+    throw 'Windows .NET Framework C# compiler (csc.exe) was not found.'
+}
+
+[IO.Directory]::CreateDirectory($location) | Out-Null
+$temporary = Join-Path $location ([Guid]::NewGuid().ToString('N') + '.exe')
+try {
+    $compilerOutput = & $compiler /nologo /target:winexe /platform:anycpu /optimize+ /codepage:65001 "/out:$temporary" $source
+    if ($LASTEXITCODE -ne 0) { throw ($compilerOutput -join [Environment]::NewLine) }
+    if ([IO.File]::Exists($output)) {
+        $backup = [IO.Path]::ChangeExtension($temporary, 'previous')
+        try { [IO.File]::Replace($temporary, $output, $backup) }
+        finally {
+            # The running launcher can keep the previous EXE mapped until Codex exits.
+            Remove-Item -LiteralPath $backup -ErrorAction SilentlyContinue
+        }
+    } else {
+        [IO.File]::Move($temporary, $output)
+    }
+    $output
+} finally {
+    [IO.File]::Delete($temporary)
+}

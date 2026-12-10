@@ -1,18 +1,15 @@
-"""Resolve current policy and run a single bounded local task."""
+"""Store project and chat preferences and Skill invocation records."""
 
-from collections import Counter
 from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
 import json
 import os
-import shutil
 import tempfile
 import threading
 
-from catalog import path_key, scan
-from isolation import inspect_image, run_container
-from runtime import Blocked, local_provider, run_staged, stage
+from catalog import path_key
+from runtime import Blocked
 
 
 _MISSING = object()
@@ -118,7 +115,7 @@ class Preferences:
         return rows
 
     def project_profile(self, project):
-        """Share one local profile between the desktop window and a verified host."""
+        """Load the project profile, migrating saved selections from older settings."""
         key = "local:" + path_key(project)
         profiles = self.data.setdefault("project_profiles", {})
         if key not in profiles:
@@ -155,96 +152,3 @@ class Preferences:
             owner = self.data if project is None else self.project_profile(project)
         owner.setdefault("policies", {})[row.key] = {"sha": row.sha, "policy": policy}
         self.save()
-
-
-def prepare(rows, policy, selected, mode):
-    chosen = {row.key: row for row in rows if row.key in selected}
-    if chosen.keys() != selected.keys():
-        raise Blocked("所选技能已移动或被移除。请刷新后重新选择。")
-    if mode != "smart" and not selected:
-        raise Blocked("请至少选择一个可用技能。")
-    for key, row in chosen.items():
-        fingerprint = row.fingerprint
-        if not selected[key] or fingerprint != selected[key]:
-            raise Blocked(f"{row.name} 的目录内容已变化。请刷新后重新选择。")
-        if not row.available or policy(row) == "off":
-            raise Blocked(f"{row.name} 当前不可用或已被禁用。")
-    if mode == "isolated":
-        counts = Counter(row.name for row in chosen.values())
-        for row in chosen.values():
-            missing = sorted(dep for dep in row.dependency_skills if counts[dep] != 1)
-            if missing:
-                raise Blocked(f"{row.name} 需要明确选中一个依赖入口：{'、'.join(missing)}。")
-        if any(n > 1 for n in counts.values()):
-            raise Blocked("隔离允许列表含多个同名技能。请保留明确的一个入口。")
-        return list(chosen.values())
-    return [row for row in rows if row.available and policy(row) != "off"]
-
-
-def run_task(preferences, project, mode, selected, prompt, model, provider, image, emit, cancelled,
-             market=None, user_root=None, project_scope=None):
-    if not project.is_dir() or not prompt.strip():
-        raise Blocked("请选择项目目录并输入任务说明。")
-    if len(prompt) > 200_000:
-        raise Blocked("任务说明过长。")
-    if mode == "isolated":
-        inspect_image(image)
-        if not model.strip():
-            raise Blocked("请输入隔离镜像中的本地模型 ID。")
-    else:
-        local_provider(provider, model)
-    keys = {} if mode == "smart" else selected
-    rows, _, errors = scan(project, user_root=user_root, **({"market": market} if market else {}))
-    if errors:
-        emit("status", f"扫描发现 {len(errors)} 条问题，具体信息可从目录查看。")
-    def policy(row):
-        return preferences.policy(row, project_scope)
-
-    candidates = prepare(rows, policy, keys, mode)
-    if cancelled.is_set():
-        raise Blocked("任务已取消。")
-    emit("status", "正在生成本次任务的技能副本和运行配置。")
-
-    def observed(event, data):
-        if event == "audit":
-            preferences.record(data)
-        emit(event, data)
-
-    with tempfile.TemporaryDirectory(prefix="panel-task-", dir=preferences.root) as temporary:
-        scratch = Path(temporary)
-        if mode == "isolated":
-            execution = scratch / ("run-" + scratch.name.removeprefix("panel-task-"))
-        else:
-            execution = scratch / "codex-home"
-        source_root = execution / "skills"
-        source_root.mkdir(parents=True)
-        planned, skipped = [], []
-        for row in candidates:
-            if cancelled.is_set():
-                raise Blocked("任务已取消。")
-            try:
-                planned.append(stage(row, source_root, policy(row), row.key in keys,
-                                     keys.get(row.key, "")))
-            except (Blocked, OSError, ValueError) as error:
-                if row.key in keys:
-                    raise Blocked(str(error)) from error
-                skipped.append(row.name)
-        if mode != "isolated":
-            while True:
-                present = Counter(item.skill.name for item in planned)
-                excluded = [item for item in planned if any(present[dep] != 1 for dep in item.skill.dependency_skills)]
-                if not excluded:
-                    break
-                for item in excluded:
-                    if item.selected:
-                        raise Blocked(f"{item.skill.name} 的关联技能缺失或同名不唯一，无法满足完整工作流。")
-                    planned.remove(item)
-                    skipped.append(item.skill.name)
-                    shutil.rmtree(item.file.parent)
-        if skipped:
-            emit("status", f"{len(skipped)} 个入口因工具或文件依赖不可用，已从本次运行排除。"
-                           f"示例：{'、'.join(skipped[:4])}")
-        if mode == "isolated":
-            run_container(execution, project, planned, model, prompt, image, observed, cancelled)
-        else:
-            run_staged(execution, project, model, provider, planned, prompt, observed, cancelled)

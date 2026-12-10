@@ -2,7 +2,6 @@
 /skills-index.json
 /control-panel/data/
 /control-panel/injector-prototype/local-install/
-/control-panel/injector-prototype/desktop/local-build/
 webview-data/
 preferences.json
 preferences.lock
@@ -14,6 +13,9 @@ audit.lock
 .env.*
 .codex/
 /.agents/plugins/marketplace.json
+*.lnk
+*.lnk.personal-skills-original
+*.lnk.personal-skills-previous
 .credentials/
 credentials/
 secrets/
