@@ -329,7 +329,7 @@
   style.replaceSync(css);
   shadow.adoptedStyleSheets = [style];
   const section = document.createElement("section");
-  section.setAttribute("aria-label", "Personal Skills");
+  section.setAttribute("aria-label", "Codex Skill Bar");
   const navigation = document.createElement("nav");
   navigation.setAttribute("aria-label", "技能分类");
   const list = document.createElement("ul");

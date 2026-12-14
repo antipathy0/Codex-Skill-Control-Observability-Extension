@@ -28,7 +28,7 @@ try {
     $launchLock = [Threading.Mutex]::new($false, 'Local\PersonalSkills.CodexLaunch')
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     $sessionId = (Get-Process -Id $PID).SessionId
-    $launcher = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../dist/PersonalSkillsLauncher.exe'))
+    $launcher = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../dist/CodexSkillBar.exe'))
     $startedWatching = [datetime]::UtcNow
     $previouslyRunning = $true  # Require an observed idle state. Never act on an existing session.
     $previousProcessIds = $null

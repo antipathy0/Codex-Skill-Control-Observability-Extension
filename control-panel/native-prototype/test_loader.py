@@ -12,6 +12,20 @@ from unittest.mock import Mock, call, patch
 import loader
 
 
+class StorageTests(unittest.TestCase):
+    def test_installed_state_survives_directory_changes_and_is_separate_from_source(self):
+        with TemporaryDirectory() as folder:
+            home = Path(folder)
+            with patch.object(loader.Path, "home", return_value=home):
+                for version in ("v1", "v2"):
+                    app = home / version
+                    with patch.object(loader, "ROOT", app / "control-panel" / "native-prototype"):
+                        self.assertEqual(loader.state_root(), app / "control-panel" / "data")
+                        (app / "runtime").mkdir(parents=True)
+                        self.assertEqual(loader.mount_receipt_root(),
+                                         home / ".personal-skills" / "SkillBar" / "native-mount")
+
+
 class CompatibilityTests(unittest.TestCase):
     def test_unknown_build_cannot_inherit_native_capabilities(self):
         with self.assertRaises(loader.ProbeError):

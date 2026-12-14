@@ -1,3 +1,20 @@
+function Get-SkillBarPython([ValidateSet('python.exe','pythonw.exe')][string]$Name) {
+    $runtime = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../runtime'))
+    if ([IO.Directory]::Exists($runtime)) {
+        $binary = Join-Path $runtime $Name
+        if (![IO.File]::Exists($binary)) { throw "Missing bundled $Name. Reinstall Codex Skill Bar." }
+        return $binary
+    }
+    Get-Command $Name -CommandType Application | Select-Object -First 1 -ExpandProperty Source
+}
+
+function Get-SkillBarState {
+    if ([IO.Directory]::Exists((Join-Path $PSScriptRoot '../../runtime'))) {
+        return Join-Path $env:USERPROFILE '.personal-skills/SkillBar'
+    }
+    [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../data'))
+}
+
 function Select-CodexMainProcess($records, [int]$sessionId) {
     $records | Where-Object {
         $_.SessionId -eq $sessionId -and $_.CommandLine -notmatch '\s--type=' -and
@@ -19,7 +36,7 @@ function Get-StartupRecoveryPackageCheck($previous) {
     $package = & $packageScript -RegistrationOnly | ConvertFrom-Json
     $ruleFiles = @(
         (Join-Path $PSScriptRoot 'compatibility.json'),
-        (Join-Path $PSScriptRoot "../data/native-mount/$($package.build).json")
+        (Join-Path (Get-SkillBarState) "native-mount/$($package.build).json")
     )
     $rules = $(foreach ($path in $ruleFiles) {
         $file = Get-Item -LiteralPath $path -ErrorAction SilentlyContinue
@@ -30,8 +47,8 @@ function Get-StartupRecoveryPackageCheck($previous) {
         return $previous
     }
 
-    $python = Get-Command python.exe -CommandType Application | Select-Object -First 1 -ExpandProperty Source
-    if (!(Get-Command pythonw.exe -CommandType Application -ErrorAction SilentlyContinue)) { return }
+    $python = Get-SkillBarPython 'python.exe'
+    if (!(Get-SkillBarPython 'pythonw.exe')) { return }
     $loader = Join-Path $PSScriptRoot 'loader.py'
     # The loader verifies the publisher signature as well as the mount rules.
     $output = & $python -X utf8 -B $loader --mount-status --expected-package $package.fullName

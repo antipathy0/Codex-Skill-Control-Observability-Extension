@@ -1,7 +1,8 @@
 $ErrorActionPreference = 'Stop'
 $location = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../dist'))
-$output = Join-Path $location 'PersonalSkillsLauncher.exe'
+$output = Join-Path $location 'CodexSkillBar.exe'
 $source = Join-Path $PSScriptRoot 'Launcher.cs'
+$icon = Join-Path $PSScriptRoot 'SkillBar.ico'
 $compiler = Join-Path ([Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeDirectory()) 'csc.exe'
 if (![IO.File]::Exists($compiler)) {
     $compiler = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
@@ -13,7 +14,7 @@ if (![IO.File]::Exists($compiler)) {
 [IO.Directory]::CreateDirectory($location) | Out-Null
 $temporary = Join-Path $location ([Guid]::NewGuid().ToString('N') + '.exe')
 try {
-    $compilerOutput = & $compiler /nologo /target:winexe /platform:anycpu /optimize+ /codepage:65001 "/out:$temporary" $source
+    $compilerOutput = & $compiler /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 "/win32icon:$icon" "/out:$temporary" $source
     if ($LASTEXITCODE -ne 0) { throw ($compilerOutput -join [Environment]::NewLine) }
     if ([IO.File]::Exists($output)) {
         $backup = [IO.Path]::ChangeExtension($temporary, 'previous')

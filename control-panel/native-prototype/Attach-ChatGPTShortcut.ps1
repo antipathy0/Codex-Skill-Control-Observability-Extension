@@ -15,10 +15,12 @@ $path = $item.FullName
 $backup = $path + '.personal-skills-original'
 $previous = $path + '.personal-skills-previous'
 $legacyLauncher = Join-Path $PSScriptRoot 'LaunchBackground.pyw'
-$launcher = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../dist/PersonalSkillsLauncher.exe'))
+$launcher = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../dist/CodexSkillBar.exe'))
 $shell = New-Object -ComObject WScript.Shell
 $link = $shell.CreateShortcut($path)
-$attached = $link.TargetPath -ieq $launcher
+$oldExe = $link.TargetPath -ieq [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../dist/PersonalSkillsLauncher.exe'))
+$attached = $oldExe -or $link.TargetPath -ieq $launcher
+if (!$ProxyPort -and $oldExe -and $link.Arguments -match '^-ProxyPort (\d{1,5})$') { $ProxyPort = [int]$Matches[1] }
 $legacyPattern = '^"' + [regex]::Escape($legacyLauncher) + '"(?:\s+-ProxyPort\s+(\d{1,5}))?$'
 $legacy = ([IO.Path]::GetFileName($link.TargetPath)) -ieq 'pythonw.exe' -and $link.Arguments -match $legacyPattern
 if (!$ProxyPort -and $legacy -and $Matches[1]) { $ProxyPort = [int]$Matches[1] }
@@ -53,7 +55,7 @@ if ($ProxyPort -and ($ProxyPort -lt 1 -or $ProxyPort -gt 65535)) { throw '代理
 $python = Get-Command python.exe -CommandType Application | Select-Object -First 1 -ExpandProperty Source
 $pythonw = & $python -E -P -c "from pathlib import Path; import sys, yaml; assert sys.version_info >= (3, 11); print(Path(sys.executable).with_name('pythonw.exe'))"
 if ($LASTEXITCODE -ne 0 -or ![IO.File]::Exists($pythonw) -or ![IO.File]::Exists((Join-Path $PSScriptRoot 'Launch.ps1'))) {
-    throw '需要 Python 3.11 或更新版本、PyYAML 和完整的 Personal Skills 文件夹。'
+    throw '需要 Python 3.11 或更新版本、PyYAML 和完整的 Codex Skill Bar 文件夹。'
 }
 $source = Get-Item -LiteralPath (Join-Path $PSScriptRoot 'Launcher.cs')
 if (![IO.File]::Exists($launcher) -or [IO.File]::GetLastWriteTimeUtc($launcher) -lt $source.LastWriteTimeUtc) {
@@ -64,7 +66,7 @@ if ($attached) {
     if (![IO.File]::Exists($backup) -and ![IO.File]::Exists($previous)) {
         throw '入口已指向工具栏，原始备份缺失。'
     }
-    if (!$ProxyPort -or $link.Arguments -eq "-ProxyPort $ProxyPort") {
+    if (!$oldExe -and (!$ProxyPort -or $link.Arguments -eq "-ProxyPort $ProxyPort")) {
         [pscustomobject]@{ state = 'already-attached'; shortcut = $path; launcher = $launcher }
         return
     }

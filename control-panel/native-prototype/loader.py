@@ -116,8 +116,15 @@ def ui_binding(binding, toolbar):
     return {"loaderSha256": binding["loaderSha256"], "coreSha256": sha256(core.encode()).hexdigest()}
 
 
+def state_root():
+    # Installation upgrades replace runtime files only. Source checkouts retain their own state.
+    if (ROOT.parent.parent / "runtime").is_dir():
+        return Path.home() / ".personal-skills" / "SkillBar"
+    return ROOT.parent / "data"
+
+
 def mount_receipt_root():
-    return ROOT.parent / "data" / "native-mount"
+    return state_root() / "native-mount"
 
 
 def mount_status(package, toolbar, *, simulation_root=None):
@@ -643,23 +650,33 @@ def click_in_client(pipe, session, point):
                                               "x": point["x"], "y": point["y"]}, session=session)
 
 
-def request_client_exit(pipe, session, context):
+def request_client_exit(pipe, session, context, *, trace=None):
     """Use this client's File > Quit command. Never send desktop-wide keys or kill a process."""
-    if pipe.process.poll() is not None:
+    def failed(stage):
+        if trace is not None:
+            trace["exitFailure"] = stage
         return False
+
+    if pipe.process.poll() is not None:
+        return failed("already-exited")
     try:
-        point = evaluate(pipe, session, context, """(() => {
+        point = evaluate(pipe, session, context, """(async () => {
+          for (let i = 0; i < 30; i++) {
             const el = document.querySelector('button#application-menu-trigger-file-menu[role=menuitem]');
-            if (!el || el.disabled || el.getAttribute("aria-expanded") !== "false") return null;
-            const rect = el.getBoundingClientRect();
-            const x = rect.x + rect.width / 2, y = rect.y + rect.height / 2;
-            return el.contains(document.elementFromPoint(x, y)) ? {x, y} : null;
-        })()""")
+            if (el && !el.disabled && el.getAttribute("aria-expanded") === "false") {
+                const rect = el.getBoundingClientRect();
+                const x = rect.x + rect.width / 2, y = rect.y + rect.height / 2;
+                if (el.contains(document.elementFromPoint(x, y))) return {x, y};
+            }
+            await new Promise(resolve => setTimeout(resolve, 50));
+          }
+          return null;
+        })()""", await_promise=True)
         if not point:
-            return False
+            return failed("file-menu-unavailable")
         click_in_client(pipe, session, point)
     except (ProbeError, OSError):
-        return False
+        return failed("file-menu-click")
     # "Sign out" is next to Quit. Require an exact application label AND accelerator
     # in the open File menu, then activate that same element in one renderer task.
     try:
@@ -675,23 +692,26 @@ def request_client_exit(pipe, session, context):
                             ["退出 ChatGPT", "退出 Codex", "Quit ChatGPT", "Quit Codex"].includes(spans[0].textContent.trim()) &&
                             spans[1].textContent.trim() === "Ctrl+Q";
                     });
-                    if (items.length !== 1) return false;
-                    items[0].click();
-                    return true;
+                    if (items.length > 1) return "ambiguous-quit";
+                    if (items.length === 1) {
+                        items[0].click();
+                        return true;
+                    }
                 }
                 await new Promise(resolve => setTimeout(resolve, 50));
             }
-            return false;
+            return document.querySelector(selector) ? "quit-unavailable" : "menu-not-open";
         })()""", await_promise=True)
         if clicked is not True:
-            return False
+            return failed(clicked or "quit-unavailable")
     except (ProbeError, OSError):
         # The process can close the renderer before the click response arrives.
         pass
     try:
-        return pipe.process.wait(timeout=15) == 0
+        code = pipe.process.wait(timeout=15)
+        return code == 0 or failed("exit-code-" + str(code))
     except (subprocess.TimeoutExpired, OSError):
-        return False
+        return failed("exit-timeout")
 
 
 class CompatibilityCheck:
@@ -738,7 +758,7 @@ def run_linked(pipe, target, session, context, install, directory, *, cli_execut
     profile_config = Path.home() / ".codex" if daily else directory / "codex-home"
     # Reuse only the environment used by the new desktop; never forward the calling chat's identity.
     child_env = None if daily else {**test_profile_process_env(directory), "CODEX_HOME": str(profile_config)}
-    panel = NativePanel(panel_dir / "data" if daily else directory / "preferences",
+    panel = NativePanel(state_root() if daily else directory / "preferences",
                         profile_config, cli_executable=cli_executable, process_env=child_env,
                         user_root=None if daily else directory, audit_enabled=events is not None,
                         audit_status=audit_status,
@@ -1111,13 +1131,24 @@ def check_catalog_filters(pipe, session, context):
 
 def check_diagnostic_entry(pipe, session, context, build):
     check = CompatibilityCheck(Path("simulation.progress"), build, mount_state.MOUNT_ONLY)
+    pipe.call("Page.bringToFront", session=session)
     toolbar_api(pipe, session, context, "setCompatibility", check.view)
-    opened = evaluate(pipe, session, context, """(() => {
+    opened = evaluate(pipe, session, context, """(async () => {
+        const wait = () => new Promise(resolve => setTimeout(resolve, 60));
         const root = document.querySelector("[data-personal-skills-native-toolbar]").shadowRoot;
         const dialog = root.querySelector("dialog.compatibility");
-        root.querySelector(".more").click();
+        const more = root.querySelector(".more");
+        const menu = root.querySelector(".more-menu");
+        for (let i = 0; i < 40; i++) {
+            const r = more.getBoundingClientRect();
+            if (document.hasFocus() && root.elementFromPoint(r.x + r.width/2, r.y + r.height/2)?.closest(".more") === more)
+                break;
+            await wait();
+        }
+        if (!menu.matches(":popover-open")) more.click();
         const button = [...root.querySelectorAll(".more-menu button")].find(b => b.textContent === "兼容性诊断");
         if (!button) return "missing-button";
+        for (let i = 0; i < 20 && !button.getClientRects().length; i++) await wait();
         if (button.disabled || !button.getClientRects().length) return "hidden-button";
         button.click();
         if (!dialog.open || dialog.querySelector("input").checked) return "dialog-not-ready";
@@ -1125,7 +1156,7 @@ def check_diagnostic_entry(pipe, session, context, build):
         if (!start || !start.getClientRects().length) return "missing-start";
         start.click();
         return true;
-    })()""")
+    })()""", await_promise=True)
     message = toolbar_api(pipe, session, context, "getRequest")
     if opened is not True or message.get("compatibilityAction") != "basic" or message.get("request"):
         raise ProbeError(f"基础模式诊断入口未通过（{opened}，请求={message.get('compatibilityAction')}）。")
@@ -1424,8 +1455,9 @@ def run(directory, *, package, features, probe=False, candidate=False, screensho
                 })()""")
                 if simulate_update and not daily and result.get("diagnosticEntry"):
                     # Let the dismissed dialog leave the top layer before opening the File menu.
+                    pipe.call("Page.bringToFront", session=session)
                     sleep(0.35)
-                    result["clientExited"] = request_client_exit(pipe, session, context)
+                    result["clientExited"] = request_client_exit(pipe, session, context, trace=result)
             elif mount_check:
                 result["removed"] = False
             elif "removed" not in result:
