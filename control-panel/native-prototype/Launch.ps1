@@ -2,6 +2,9 @@
     [switch]$Probe,
     [switch]$PlainProbe,
     [switch]$MountStatus,
+    [switch]$SimulateUpdate,
+    [switch]$CheckCompatibility,
+    [ValidateSet('basic','full')][string]$CheckMode,
     [switch]$PrepareAutoMount,
     [switch]$AllowTestMessage,
     [switch]$RunAutoMount,
@@ -25,19 +28,28 @@
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
+# The existing Windows EXE forwards extra flags with -Daily -Background.
+if ($CheckCompatibility) {
+    if ($AllowTestMessage -or $CheckMode -or $RunAutoMount) { throw '独立入口仅支持基础诊断。' }
+    $Daily = $Background = $false
+    $PrepareAutoMount = $true
+    $CheckMode = 'basic'
+    $Wait = 120
+}
+if ($CheckMode -and (!$PrepareAutoMount -or $AllowTestMessage)) { throw '请选择一种隔离诊断方式。' }
 if ($SchemaBaseline -and !$Diagnostics) { throw '协议基线目录需要 -Diagnostics。' }
 if ($AllowTestMessage -and !$PrepareAutoMount) { throw '自动发送只可通过隔离验收准备模式授权。' }
 $mountCheck = $PrepareAutoMount -or $RunAutoMount
 if ($AfterStartupRecovery -and (!$Daily -or $ReopenThread)) {
     throw '启动恢复需要日用模式。'
 }
-if (($MountStatus -or $mountCheck) -and
-    (@($MountStatus, $PrepareAutoMount, $RunAutoMount).Where({ $_ }).Count -ne 1 -or
+if (($MountStatus -or $mountCheck -or $SimulateUpdate) -and
+    (@($MountStatus, $PrepareAutoMount, $RunAutoMount, $SimulateUpdate).Where({ $_ }).Count -ne 1 -or
      $Diagnostics -or $Probe -or $PlainProbe -or $Candidate -or $Integrated -or $Daily -or
      $Screenshot -or $Background)) {
     throw '请选择一种独立挂载验收模式。'
 }
-if ([bool]$RunAutoMount -ne [bool]$ExpectedMountPackage) { throw '后台验收需要固定的 Windows 包标识。' }
+if (!$CheckMode -and [bool]$RunAutoMount -ne [bool]$ExpectedMountPackage) { throw '后台验收需要固定的 Windows 包标识。' }
 if (($Diagnostics -and ($Probe -or $PlainProbe -or $Candidate -or $Integrated -or $Daily -or $Screenshot)) -or
     ($Probe -or $PlainProbe) -and ($Integrated -or $Daily -or $Candidate -or $Screenshot) -or
     ($Probe -and $PlainProbe) -or ($Daily -and $Candidate)) {
@@ -52,9 +64,7 @@ if ($ReopenThread -and (!$Daily -or $ReopenThread -notmatch '^[0-9a-f]{8}(-[0-9a
     throw '会话恢复只接受日常启动和有效的本地会话 ID。'
 }
 
-function Test-RunningCodex {
-    return [bool](Get-Process -Name ChatGPT -ErrorAction SilentlyContinue)
-}
+. (Join-Path $PSScriptRoot 'StartupRecovery.ps1')
 
 function Request-CodexWindow {
     $explorer = Join-Path $env:SystemRoot 'explorer.exe'
@@ -112,10 +122,27 @@ function Get-MountStatus($package) {
     $response | ConvertFrom-Json
 }
 
-function Start-AutoMountCheck($package) {
-    $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    $options = '-NoProfile -NonInteractive -File "{0}" -RunAutoMount -Wait 25 -ExpectedMountPackage "{1}"' -f $PSCommandPath,$package.fullName
-    Start-Process -FilePath $powershell -ArgumentList $options -WindowStyle Hidden
+function Invoke-ToolbarCheck($request, $package, $replyFile, $activeCapabilities) {
+    $mode = $request.mode
+    $reply = @{ id=$request.id; mode=$mode; state='failed'; restartNeeded=$false }
+    try {
+        $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        if ($mode -cnotin @('basic','full')) { throw 'Invalid diagnostic mode.' }
+        $output = & $powershell -NoProfile -NonInteractive -File (Join-Path $PSScriptRoot 'Launch.ps1') -PrepareAutoMount -CheckMode $mode -Wait 120 -ExpectedMountPackage $package.fullName
+        $check = ($output -join [Environment]::NewLine) | ConvertFrom-Json
+        if ($check.state) { $reply.state = $check.state }
+        $reply.capabilities = $check.capabilities
+        $reply.acceptance = $check.evidence.acceptance
+        if ($check.registered) {
+            $effective = (Get-MountStatus $package).capabilities
+            foreach ($key in @('session','draft','audit')) {
+                if ($effective.$key -ne $activeCapabilities.$key) { $reply.restartNeeded = $true }
+            }
+        }
+    } catch {
+        $reply.state = 'failed'
+    }
+    [IO.File]::WriteAllText($replyFile, ($reply | ConvertTo-Json -Depth 5 -Compress))
 }
 
 function Write-Fallback($package, [string]$reason) {
@@ -129,8 +156,10 @@ $locked = $false
 $report = $null
 $progressFile = $null
 $recoveryPending = [bool]$AfterStartupRecovery
+$lastCheckId = $null
+$restartReady = $false
 try {
-    if ($Daily -or $mountCheck) {
+    if ($Daily -or $mountCheck -or $SimulateUpdate) {
         $lockName = if ($Daily) { 'Local\PersonalSkills.CodexLaunch' } else { 'Local\PersonalSkills.MountCheck' }
         $mutex = [Threading.Mutex]::new($false, $lockName)
         try { $locked = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $locked = $true }
@@ -149,7 +178,7 @@ try {
         }
         throw
     }
-    if ($RunAutoMount -and $package.fullName -ne $ExpectedMountPackage) { exit 2 }
+    if ($ExpectedMountPackage -and $package.fullName -ne $ExpectedMountPackage) { exit 2 }
     if ($MountStatus) {
         Get-MountStatus $package | ConvertTo-Json -Depth 6
         exit 0
@@ -163,25 +192,14 @@ try {
         exit $LASTEXITCODE
     }
     if ($Daily) {
-        $capability = $null
         try {
-            $registry = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'compatibility.json') -Raw | ConvertFrom-Json
-            if ($registry.schema -eq 1 -and $registry.builds) {
-                $capability = $registry.builds.PSObject.Properties[$package.build].Value
-            }
+            $mount = Get-MountStatus $package
         } catch {
-            Write-Fallback $package '兼容性记录不可读。'
+            Write-Fallback $package '未能核对安装包或兼容性记录。'
             exit 0
         }
-        $auto = $null
-        if ($null -eq $capability) {
-            try { $auto = Get-MountStatus $package } catch { Write-Output $_.Exception.Message }
-        }
-        if (($capability.mount -isnot [bool] -or !$capability.mount) -and !$auto.nativeEligible) {
-            Write-Fallback $package '此构建的原生工具栏待验收。'
-            if ($auto.shouldProbe) {
-                try { Start-AutoMountCheck $package } catch { Write-Output $_.Exception.Message }
-            }
+        if (!$mount.nativeEligible -and !$mount.basicEligible) {
+            Write-Fallback $package $mount.reason
             exit 0
         }
         if ($AfterStartupRecovery) {
@@ -202,6 +220,8 @@ try {
     $report = Join-Path $env:TEMP ('personal-skills-native-report-' + [guid]::NewGuid().ToString('n') + '.json')
     $arguments = '-X utf8 -B "{0}" --wait {1} --hold {2} --report "{3}" --expected-package "{4}"' -f $entry,$Wait,$Hold,$report,$package.fullName
     $progressFile = [IO.Path]::ChangeExtension($report, 'progress')
+    if ($SimulateUpdate) { $arguments += ' --simulate-update' }
+    if ($CheckMode) { $arguments += " --check-mode $CheckMode" }
     if ($Probe) { $arguments += ' --probe' }
     if ($PlainProbe) { $arguments += ' --plain-probe' }
     if ($PrepareAutoMount) { $arguments += ' --prepare-auto-mount' }
@@ -251,6 +271,15 @@ try {
                     $recoveryPending = $false
                 }
                 if ($status.loaderPid) { $loaderPid = $status.loaderPid }
+                if ($Daily -and $status.phase -eq 'backend-ready') {
+                    $request = $status.checkRequest
+                    if ($request.id -cmatch '^[0-9a-f]{32}$' -and $request.id -ne $lastCheckId -and
+                            $request.mode -cin @('basic','full')) {
+                        $lastCheckId = $request.id
+                        $replyFile = [IO.Path]::ChangeExtension($progressFile, 'check')
+                        Invoke-ToolbarCheck $request $package $replyFile $status.activeCapabilities
+                    }
+                }
                 if ($Daily -and $status.phase -eq 'native-fallback' -and !$fallback -and !$status.nativeReady) {
                     Write-Fallback $package $status.reason
                     $fallback = $true
@@ -268,16 +297,33 @@ try {
                 # Store package virtualization can reject a same-folder rename. Publish
                 # from the ordinary launcher after validating the worker's receipt.
                 $publisher = Get-Command python.exe -CommandType Application | Select-Object -First 1 -ExpandProperty Source
-                & $publisher -X utf8 -B $entry --expected-package $package.fullName --finish-mount $report
-                exit $LASTEXITCODE
+                $published = & $publisher -X utf8 -B $entry --expected-package $package.fullName --finish-mount $report
+                $publishCode = $LASTEXITCODE
+                if ($CheckCompatibility) {
+                    Add-Type -AssemblyName System.Windows.Forms
+                    $outcome = ($published -join [Environment]::NewLine) | ConvertFrom-Json
+                    $message = if ($outcome.capabilities.draft) { '基础诊断通过。完全退出 Codex 并重新打开后生效。' }
+                    elseif ($outcome.capabilities.mount) { '工具栏挂载通过，聊天或草稿待验证。请核对隔离登录状态后重试。' }
+                    else { '诊断未通过。请在隔离窗口登录并打开聊天后重试。' }
+                    [void][Windows.Forms.MessageBox]::Show($message, 'Personal Skills · 兼容性诊断')
+                }
+                $published
+                exit $publishCode
             }
             $result | ConvertTo-Json -Depth 6
             if ($Daily) {
+                # Only the final report can confirm that our own client has exited.
+                $restartReady = $clientStarted -and $result.restartConfirmed -eq $true -and
+                    $result.state -eq 'mounted' -and !(Test-RunningCodex)
                 if ($result.state -ne 'mounted' -and !$fallback -and !$clientStarted) {
                     $package = & (Join-Path $PSScriptRoot 'Get-HostPackage.ps1') | ConvertFrom-Json
                     Write-Fallback $package ([string]$result.reason)
                 }
                 exit 0
+            }
+            if ($SimulateUpdate) {
+                if ($result.state -eq 'simulation-passed') { exit 0 }
+                exit 2
             }
             if ($RunAutoMount -and $result.state -eq 'mount-check-skipped') { exit 0 }
             if ($result.state -eq 'blocked') { exit 2 }
@@ -303,7 +349,7 @@ try {
     exit 0
 } finally {
     if ($report) {
-        foreach ($owned in @($report, $progressFile, [IO.Path]::ChangeExtension($progressFile, 'tmp'))) {
+        foreach ($owned in @($report, $progressFile, [IO.Path]::ChangeExtension($progressFile, 'tmp'), [IO.Path]::ChangeExtension($progressFile, 'check'))) {
             if (Test-Path -LiteralPath $owned -PathType Leaf) {
                 Remove-Item -LiteralPath $owned -ErrorAction SilentlyContinue
             }
@@ -311,4 +357,14 @@ try {
     }
     if ($locked) { $mutex.ReleaseMutex() }
     if ($mutex) { $mutex.Dispose() }
+    if ($restartReady) {
+        $launcher = Join-Path $PSScriptRoot '../../dist/PersonalSkillsLauncher.exe'
+        $relaunch = @{FilePath=$launcher; WindowStyle='Hidden'}
+        $options = @()
+        if ($ProxyPort) { $options += "-ProxyPort $ProxyPort" }
+        if ($NoSkillAudit) { $options += '-NoSkillAudit' }
+        if ($options) { $relaunch.ArgumentList = $options }
+        '{"phase":"restart-requested"}'
+        Start-Process @relaunch
+    }
 }

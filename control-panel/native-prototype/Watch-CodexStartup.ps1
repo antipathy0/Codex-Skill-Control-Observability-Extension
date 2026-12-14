@@ -31,6 +31,8 @@ try {
     $launcher = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../dist/PersonalSkillsLauncher.exe'))
     $startedWatching = [datetime]::UtcNow
     $previouslyRunning = $true  # Require an observed idle state. Never act on an existing session.
+    $previousProcessIds = $null
+    $parents = @()
     $allowAfter = [datetime]::MinValue
     $packageCheck = $null
     $readPackageAfter = [datetime]::MinValue
@@ -40,7 +42,14 @@ try {
         $processes = [Diagnostics.Process]::GetProcessesByName('ChatGPT')
         try {
             $local = @($processes | Where-Object { $_.SessionId -eq $sessionId })
-            if (!$local.Count) {
+            $processIds = ($local.Id | Sort-Object) -join ','
+            if ($processIds -cne $previousProcessIds) {
+                $records = @(if ($local.Count) { Get-LocalCodexProcesses $sessionId | Where-Object ProcessId -In $local.Id })
+                if ($records.Count -ne $local.Count) { continue }
+                $parents = @(Select-CodexMainProcess $records $sessionId)
+                $previousProcessIds = $processIds
+            }
+            if (!$parents.Count) {
                 $becameIdle = $previouslyRunning
                 $previouslyRunning = $false
                 if (!$ObserveOnly -and ($becameIdle -or [datetime]::UtcNow -ge $readPackageAfter)) {
@@ -56,12 +65,6 @@ try {
             if ($previouslyRunning) { continue }
             $previouslyRunning = $true
             if ([datetime]::UtcNow -lt $allowAfter) { continue }
-            $records = @(Get-CimInstance Win32_Process -Filter "Name='ChatGPT.exe'")
-            $parents = @($records |
-                Where-Object {
-                    $_.SessionId -eq $sessionId -and $_.CommandLine -and $_.CommandLine -notmatch '\s--type=' -and
-                    $_.ExecutablePath -like '*\WindowsApps\OpenAI.Codex_*__2p2nqsd0c76g0\app\ChatGPT.exe'
-                })
             if ($parents.Count -ne 1) { continue }
             $process = $local | Where-Object Id -eq $parents[0].ProcessId | Select-Object -First 1
             if (!$process) { continue }
@@ -71,6 +74,10 @@ try {
                 @{phase='watcher-observed'; pid=$process.Id; detectionMs=[int]([datetime]::UtcNow - $started).TotalMilliseconds} |
                     ConvertTo-Json -Compress
                 continue
+            }
+            # Registration can change between the last idle poll and this launch.
+            if (!$packageCheck -or $parents[0].ExecutablePath -ine $packageCheck.Package.path) {
+                try { $packageCheck = Get-StartupRecoveryPackageCheck $null } catch { $packageCheck = $null }
             }
             $package = $packageCheck.Package
             if (!$packageCheck.Eligible -or $parents[0].ExecutablePath -ine $package.path -or
@@ -82,7 +89,8 @@ try {
             if (!$free) { continue }
             try {
                 '{"phase":"watcher-requested"}'
-                $options = Stop-UnshownCodex $process $started.Ticks $records $package $sessionId $identity.User.Value
+                $freshRecords = Get-LocalCodexProcesses $sessionId
+                $options = Stop-UnshownCodex $process $started.Ticks $freshRecords $package $sessionId $identity.User.Value
                 if (!$options) {
                     '{"state":"recovery-skipped"}'
                     continue
@@ -102,7 +110,7 @@ try {
                 Start-Process -FilePath $explorer -ArgumentList 'shell:AppsFolder\OpenAI.Codex_2p2nqsd0c76g0!App' -WindowStyle Hidden
                 '{"state":"fallback"}'
             }
-        } catch [InvalidOperationException], [ComponentModel.Win32Exception] {
+        } catch [InvalidOperationException], [ComponentModel.Win32Exception], [Microsoft.Management.Infrastructure.CimException] {
             # A process may exit between enumeration and reading its properties.
         } finally {
             foreach ($process in $processes) { $process.Dispose() }

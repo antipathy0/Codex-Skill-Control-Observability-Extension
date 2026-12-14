@@ -1,5 +1,6 @@
 """Store project and chat preferences and Skill invocation records."""
 
+from collections import deque
 from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
@@ -95,24 +96,30 @@ class Preferences:
             self.baseline = deepcopy(self.data)
 
     def record(self, row):
-        with self.lock, preferences_lock(self.root / "audit.lock"), self.audit_path.open("a", encoding="utf-8") as writer:
+        self.append_record(self.audit_path, row)
+
+    def append_record(self, path, row):
+        with self.lock, preferences_lock(self.root / "audit.lock"), path.open("a", encoding="utf-8") as writer:
             writer.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
 
-    def audit_rows(self, *, include_self_reports=False):
+    def saved_records(self, path, *, limit=None):
         try:
-            lines = self.audit_path.read_text(encoding="utf-8").splitlines()[-200:]
-        except OSError:
-            return []
-        rows = []
-        for line in reversed(lines):
-            try:
-                row = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(row, dict) and "skill.name" in row and "skill.invocation_type" in row and "turn.id" in row:
-                if include_self_reports or row["skill.invocation_type"] in ("explicit", "implicit"):
-                    rows.append(row)
-        return rows
+            with path.open(encoding="utf-8") as source:
+                lines = source if limit is None else reversed(deque(source, maxlen=limit))
+                for line in lines:
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(row, dict):
+                        yield row
+        except (OSError, UnicodeError):
+            return
+
+    def audit_rows(self, *, include_self_reports=False, limit=200):
+        return [row for row in self.saved_records(self.audit_path, limit=limit)
+                if all(key in row for key in ("skill.name", "skill.invocation_type", "turn.id"))
+                and (include_self_reports or row["skill.invocation_type"] in ("explicit", "implicit"))]
 
     def project_profile(self, project):
         """Load the project profile, migrating saved selections from older settings."""

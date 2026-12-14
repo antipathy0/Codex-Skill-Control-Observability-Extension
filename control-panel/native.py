@@ -25,7 +25,8 @@ def skill_refs(rows, selected, policy, *, native_paths=False, reference_names=No
             raise Blocked(f"{row.name} 的内容已变化。请重新选择。")
         reference = row.name if reference_names is None else reference_names[row.key]
         qualified = reference_names is not None and ":" in reference
-        if counts[row.name.casefold()] > 1 and not (native_paths or qualified):
+        # NativePanel has already checked exact discovery names (e.g. pdf vs pdf:pdf).
+        if counts[row.name.casefold()] > 1 and not (native_paths or reference_names is not None):
             raise Blocked(f"有多个启用的 {row.name} 入口，请在 Codex 输入 $ 并选择对应来源。")
         if not SKILL_REFERENCE_NAME.fullmatch(reference) or (":" in reference and not qualified):
             raise Blocked(f"请在 Codex 的 $ 选择器选取 {row.name}。")

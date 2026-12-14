@@ -89,6 +89,27 @@ def scan_skill_roots(root, found, errors, **info):
         errors.append(f"{root}：{error}")
 
 
+def recommended_manual(text, legacy_manual):
+    if legacy_manual:
+        return "原说明或旧版元数据建议显式指定。"
+    if re.search(
+        r"\b(?:use(?: this skill)? only|only (?:use|invoke)(?: this skill)?) (?:when|if)\b"
+        r"[^.!?\n]{0,100}\bexplicit(?:ly)?\b|(?:仅|只)(?:在|当)[^。！？\n]{0,36}明确"
+        r"[^。！？\n]{0,24}(?:要求|指定|调用|使用)",
+        text, re.I,
+    ):
+        return "作者要求在用户明确指定或要求时使用。"
+    if re.search(
+        r"\b(?:ask (?:the )?user to |(?:must|first) )(?:specify|confirm|select|choose)\b"
+        r"[^.!?\n]{0,55}\b(?:target branch|deployment environment|release target|migration scope|operation scope)\b"
+        r"|(?:先|必须)(?:请用户|由用户)?(?:明确|确认|指定|选择)"
+        r"(?:发布目标|目标分支|部署环境|迁移范围|操作范围)",
+        text, re.I,
+    ):
+        return "执行前需明确目标、范围或环境。"
+    return ""
+
+
 def skill_metadata(path):
     text = path.read_text(encoding="utf-8-sig")
     match = re.match(r"^---\s*?\n(.*?)\n---(?:\n|$)", text, re.S)
@@ -96,16 +117,24 @@ def skill_metadata(path):
         raise ValueError("缺少 YAML frontmatter")
     front = yaml.safe_load(match.group(1)) or {}
     data = {}
+    native_manual = False
     for file in (path.parent / "agents" / "openai.yaml", path.parent / "SKILL.json"):
         if file.is_file() and not linked(file):
             raw = file.read_text(encoding="utf-8-sig")
             meta = (json.loads(raw) if file.suffix == ".json" else yaml.safe_load(raw)) or {}
+            if file.name == "openai.yaml":
+                native_manual = (meta.get("policy") or {}).get("allow_implicit_invocation") is False
             data.update(meta)
     front_policy = front.get("disable-model-invocation") is True
     policy = data.get("policy") or {}
     manual = policy.get("allow_implicit_invocation", policy.get("allowImplicitInvocation")) is False
     tool_deps = (data.get("dependencies") or {}).get("tools") or []
-    return front, match.end(), manual, front_policy, tool_deps
+    if native_manual:
+        guidance = ("only", "通过 $ 显式指定此 Skill。")
+    else:
+        reason = recommended_manual(text, manual or front_policy)
+        guidance = ("recommended", reason) if reason else ("", "")
+    return front, manual, front_policy, tool_deps, guidance
 
 
 @dataclass
@@ -131,6 +160,9 @@ class Skill:
     duplicate: str = ""
     package_root: Path | None = None
     bundle_tools: bool = False
+    manual_usage: str = ""
+    manual_reason: str = ""
+    disabled_reason: str = ""
 
     @property
     def fingerprint(self):
@@ -192,9 +224,11 @@ def scan(project, market=MARKET_ROOT, user_root=None, *, codex_home=None, discov
                     with_tools = any((version / part).is_file() for part in
                                      ("mcp.json", ".mcp.json", ".app.json"))
                     scan_skill_roots(component, found, errors, origin=plugin_id, plugin=plugin_id,
-                                     active=active, version=version.name, package_root=version,
+                                     active=enabled is not False, historical=version != versions[0],
+                                     version=version.name, package_root=version,
                                      tools=with_tools)
 
+    reported_paths = set()
     for entry in discovered:
         # Add only the individual file Codex reported. Keep the general directory walk link-free.
         reported = Path(entry["path"].removeprefix("\\\\?\\"))
@@ -203,6 +237,7 @@ def scan(project, market=MARKET_ROOT, user_root=None, *, codex_home=None, discov
         try:
             path = reported.resolve(strict=True)
             key = path_key(path)
+            reported_paths.add(key)
             if key in found:
                 continue
             if path.name.casefold() != "skill.md" or not path.is_file() or linked(path):
@@ -216,8 +251,10 @@ def scan(project, market=MARKET_ROOT, user_root=None, *, codex_home=None, discov
 
     results = []
     for key, (path, info) in found.items():
+        if info.get("historical") and key not in reported_paths:
+            continue
         try:
-            meta, _, manual, front_manual, tools = skill_metadata(path)
+            meta, manual, front_manual, tools, guidance = skill_metadata(path)
             name = str(meta.get("name") or path.parent.name)
             sha = hashlib.sha256(path.read_bytes()).hexdigest()
         except (OSError, ValueError, yaml.YAMLError, AttributeError) as error:
@@ -235,12 +272,18 @@ def scan(project, market=MARKET_ROOT, user_root=None, *, codex_home=None, discov
                 row = plugin_index.get((source, plugin_name, name), {})
         category = row.get("category") or (plugin.split("@")[0][9:].title() if
                                             plugin.endswith("@personal-skills") else "未分类")
-        active = info.get("active", True)
+        available = info.get("active", True)
+        active = available
         for rule in rules:
             if (rule.get("path") and path_key(rule["path"]) == key) or rule.get("name") in (
                 name, f"{plugin.split('@')[0]}:{name}" if plugin else name
             ):
-                active = bool(rule.get("enabled", True)) and info.get("active", True)
+                active = available and bool(rule.get("enabled", True))
+        disabled_reason = ""
+        if not available:
+            disabled_reason = "插件已停用" if plugin else "系统技能已关闭"
+        elif not active:
+            disabled_reason = "配置中已禁用"
         dependency = row.get("dependencies", {})
         provenance = row.get("source", {})
         origin = provenance.get("source") or info["origin"]
@@ -252,26 +295,22 @@ def scan(project, market=MARKET_ROOT, user_root=None, *, codex_home=None, discov
         notes = []
         if front_manual and not manual:
             notes.append("原说明标为仅手动，Skill 元数据尚未声明该策略。")
-        if not info.get("active", True):
-            notes.append("插件版本未启用或属于历史缓存。")
+        if disabled_reason:
+            notes.append(disabled_reason)
         if row.get("status") == "deferred":
             notes.append(str(row.get("reason") or "迁移暂缓"))
         default = ("manual" if manual or front_manual else "auto") if active and info.get("enabled", True) else "off"
         results.append(Skill(
             key, name, str(meta.get("description") or row.get("description", "")), category,
             origin, association, path, default,
-            available=info.get("active", True), plugin=plugin, version=info.get("version", ""), sha=sha,
+            available=available, plugin=plugin, version=info.get("version", ""), sha=sha, disabled_reason=disabled_reason,
             license=str(license_label), notes=" ".join(notes), dependency_skills=dependency.get("referenced_skills", []),
             dependency_tools=tools or dependency.get("declared_tools", []),
             dependency_notes=dependency.get("workflow_requirements", []),
             relative=dependency.get("relative_references", []), package_root=info.get("package_root"),
-            bundle_tools=info.get("tools", False)
+            bundle_tools=info.get("tools", False), manual_usage=guidance[0], manual_reason=guidance[1]
         ))
-    for key, item in exact.items():
-        if key not in found:
-            results.append(Skill(key, item["name"], item["description"], item["category"],
-                                 item["source"].get("source", "分类索引"), "索引关联", Path(item["path"]),
-                                 "off", available=False, notes="索引位置当前不可用。"))
+    # Index entries enrich installed files only. Stale favorites are handled by the panel.
     names = defaultdict(list)
     for skill in results:
         names[skill.name.casefold()].append(skill)

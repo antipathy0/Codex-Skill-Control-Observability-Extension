@@ -67,6 +67,7 @@ class ClientView:
                 "id": skill_id, "name": row.name, "description": row.description,
                 "origin": row.origin, "category": row.category, "available": row.available,
                 "policy": policy, "effective": row.default,
+                "manualUsage": row.manual_usage, "manualReason": row.manual_reason,
                 "association": row.association, "duplicate": row.duplicate,
                 "plugin": row.plugin, "license": row.license,
                 "dependencies": [*row.dependency_skills, *row.dependency_notes],
@@ -83,7 +84,7 @@ class ClientView:
     def change(self, request):
         return self.change_project(self.resolve(), request)
 
-    def change_project(self, project, request, *, thread=None, one_entry_per_name=False):
+    def change_project(self, project, request, *, thread=None, selection_key=None):
         if not isinstance(request, dict) or not self.scope or request.get("scope") != self.scope:
             raise Blocked("会话已切换，操作已取消。")
         action = request.get("action")
@@ -110,9 +111,9 @@ class ClientView:
                     fingerprint = row.fingerprint
                     if not fingerprint or self.preferences.policy(row, project, thread) == "off":
                         raise Blocked("技能已禁用或无法核对内容。")
-                    if one_entry_per_name:
+                    if selection_key:
                         for sibling in self.rows.values():
-                            if sibling.key != row.key and sibling.name.casefold() == row.name.casefold():
+                            if sibling.key != row.key and selection_key(sibling) == selection_key(row):
                                 selected.pop(sibling.key, None)
                     selected[row.key] = fingerprint
                 else:

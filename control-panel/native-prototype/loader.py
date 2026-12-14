@@ -90,39 +90,63 @@ def mount_binding(package, toolbar):
     base = Path(__file__).resolve().parent
     sources = [base / name for name in ("loader.py", "mount_state.py", "acceptance.py")]
     sources.extend(base.parent / name for name in
-                   ("native_panel.py", "runtime.py", "catalog.py", "client_view.py", "controller.py", "native.py"))
+                   ("native_panel.py", "runtime.py", "catalog.py", "client_view.py", "controller.py", "native.py",
+                    "usage_report.py"))
     return mount_state.identity(package, b"\0".join(path.read_bytes() for path in sources), toolbar)
+
+
+UI_SECTIONS = ("theme", "filters", "statistics", "hints", "render")
+
+
+def toolbar_core(source):
+    """Exclude marked presentation blocks only. Unknown layouts require an exact match."""
+    markers = re.findall(r"(?m)^  // ui:(start|end) (\w+)$", source)
+    if markers != [(edge, name) for name in UI_SECTIONS for edge in ("start", "end")]:
+        return None
+    return re.sub(r"(?ms)^  // ui:start (\w+)$.*?^  // ui:end \1$", r"// ui:\1", source)
+
+
+def ui_binding(binding, toolbar):
+    try:
+        core = toolbar_core(toolbar.decode("utf-8").replace("\r\n", "\n"))
+    except UnicodeError:
+        return None
+    if core is None:
+        return None
+    return {"loaderSha256": binding["loaderSha256"], "coreSha256": sha256(core.encode()).hexdigest()}
 
 
 def mount_receipt_root():
     return ROOT.parent / "data" / "native-mount"
 
 
-def mount_status(package, toolbar):
+def mount_status(package, toolbar, *, simulation_root=None):
     build = package["build"]
-    if build in manifest_builds():
+    if simulation_root is None and build in manifest_builds():
         try:
             features = verified_capabilities(build)
         except ProbeError as exc:
             return {"build": build, "nativeEligible": False, "shouldProbe": False, "reason": str(exc)}
         return {"build": build, "nativeEligible": True, "shouldProbe": False, "capabilities": features}
 
-    root = mount_receipt_root()
+    root = simulation_root or mount_receipt_root()
     binding = mount_binding(package, toolbar)
-    attempt = mount_state.local_attempt(root, binding)
+    attempt = mount_state.local_attempt(root, binding, ui_binding=ui_binding(binding, toolbar))
     profile = mount_state.local_root()
     sending_allowed = mount_state.test_message_allowed(profile)
     if attempt and attempt.get("registered") is True and mount_state.mount_passed(attempt.get("evidence")):
         evidence = attempt["evidence"]
         return {"build": build, "nativeEligible": True, "shouldProbe": False,
-                "automatic": True, "capabilities": mount_state.acceptance_capabilities(evidence),
+                "automatic": True, "uiOnlyChange": attempt["identity"] != binding,
+                "capabilities": mount_state.acceptance_capabilities(evidence),
                 "testMessageAuthorized": sending_allowed, "acceptance": evidence.get("acceptance")}
     prepared = (mount_state.ready(root) and mount_state.directory_is_local(profile.parent)
                 and mount_state.directory_is_local(profile))
     evidence = attempt.get("evidence") if attempt else None
-    return {"build": build, "nativeEligible": False, "shouldProbe": prepared and attempt is None,
+    return {"build": build, "nativeEligible": False, "basicEligible": True,
+            "capabilities": mount_state.MOUNT_ONLY.copy(), "shouldProbe": prepared and attempt is None,
             "profilePrepared": prepared, "lastAttempt": evidence.get("state") if isinstance(evidence, dict) else None,
-            "reason": "此构建的原生工具栏待验收。"}
+            "reason": "基础模式，完整功能待诊断。"}
 
 
 def protocol_fingerprints(folder):
@@ -529,12 +553,15 @@ def capture_toolbar(pipe, session, context, destination):
 
 
 def check_release_window():
-    command = "if (Get-Process -Name ChatGPT -ErrorAction SilentlyContinue) { exit 3 }"
+    recovery = str(ROOT / "StartupRecovery.ps1").replace("'", "''")
+    command = f"$ErrorActionPreference = 'Stop'; . '{recovery}'; if (Test-RunningCodex) {{ exit 3 }}"
     result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
                             check=False, timeout=10, capture_output=True,
                             creationflags=subprocess.CREATE_NO_WINDOW)
-    if result.returncode != 0:
+    if result.returncode == 3:
         raise ProbeError("请先退出正在运行的 Codex，再使用日常配置启动。")
+    if result.returncode != 0:
+        raise ProbeError("未能核对当前 Codex 进程状态。")
 
 
 def toolbar_api(pipe, session, context, method, *args, await_promise=False):
@@ -566,7 +593,7 @@ def replace_toolbar(pipe, session, context, install, candidate):
             const layout = load();
             const replacement = globalThis.__personalSkillsPrototype;
             if (layout?.state !== "mounted" || layout.buttons !== 6 || !layout.aboveComposer ||
-                !["getRequest", "setView", "appendDraft", "reloadState", "dispose"]
+                !["getRequest", "setView", "setCompatibility", "appendDraft", "reloadState", "dispose"]
                     .every(name => typeof replacement?.[name] === "function") ||
                 replacement.restoreReloadState?.(saved) !== true) {
                 throw new Error("Toolbar replacement failed validation");
@@ -595,8 +622,12 @@ def reload_toolbar(pipe, session, context, path, revision, install, features):
             return revision, install, None
     except (OSError, UnicodeError):
         return revision, install, None
-    if candidate == install:
+    installed = install.replace("\r\n", "\n")
+    if candidate == installed:
         return modified, install, None
+    core = toolbar_core(installed)
+    if core is None or core != toolbar_core(candidate):
+        return modified, install, "restart-required"
     try:
         outcome = replace_toolbar(pipe, session, context, install, candidate)
     except ProbeError:
@@ -604,6 +635,96 @@ def reload_toolbar(pipe, session, context, path, revision, install, features):
     if outcome == "deferred":
         return revision, install, None
     return modified, candidate if outcome == "reloaded" else install, outcome
+
+
+def click_in_client(pipe, session, point):
+    for event in ("mousePressed", "mouseReleased"):
+        pipe.call("Input.dispatchMouseEvent", {"type": event, "button": "left", "clickCount": 1,
+                                              "x": point["x"], "y": point["y"]}, session=session)
+
+
+def request_client_exit(pipe, session, context):
+    """Use this client's File > Quit command. Never send desktop-wide keys or kill a process."""
+    if pipe.process.poll() is not None:
+        return False
+    try:
+        point = evaluate(pipe, session, context, """(() => {
+            const el = document.querySelector('button#application-menu-trigger-file-menu[role=menuitem]');
+            if (!el || el.disabled || el.getAttribute("aria-expanded") !== "false") return null;
+            const rect = el.getBoundingClientRect();
+            const x = rect.x + rect.width / 2, y = rect.y + rect.height / 2;
+            return el.contains(document.elementFromPoint(x, y)) ? {x, y} : null;
+        })()""")
+        if not point:
+            return False
+        click_in_client(pipe, session, point)
+    except (ProbeError, OSError):
+        return False
+    # "Sign out" is next to Quit. Require an exact application label AND accelerator
+    # in the open File menu, then activate that same element in one renderer task.
+    try:
+        clicked = evaluate(pipe, session, context, """(async () => {
+            const selector = '[role=menu][data-state=open][aria-labelledby=application-menu-trigger-file-menu]';
+            for (let i = 0; i < 20; i++) {
+                const menu = document.querySelector(selector);
+                if (menu) {
+                    const items = [...menu.querySelectorAll('[role=menuitem]')].filter(item => {
+                        const spans = item.querySelectorAll(":scope > div > span");
+                        return spans.length === 2 && item.getClientRects().length &&
+                            !item.matches('[aria-disabled=true], [data-disabled]') &&
+                            ["退出 ChatGPT", "退出 Codex", "Quit ChatGPT", "Quit Codex"].includes(spans[0].textContent.trim()) &&
+                            spans[1].textContent.trim() === "Ctrl+Q";
+                    });
+                    if (items.length !== 1) return false;
+                    items[0].click();
+                    return true;
+                }
+                await new Promise(resolve => setTimeout(resolve, 50));
+            }
+            return false;
+        })()""", await_promise=True)
+        if clicked is not True:
+            return False
+    except (ProbeError, OSError):
+        # The process can close the renderer before the click response arrives.
+        pass
+    try:
+        return pipe.process.wait(timeout=15) == 0
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+
+
+class CompatibilityCheck:
+    """One request at a time. The ordinary launcher owns isolation and receipt publication."""
+
+    def __init__(self, progress, build, features):
+        self.reply = progress.with_suffix(".check")
+        self.request = None
+        self.active = {key: features[key] for key in CAPABILITIES}
+        self.view = {"build": build, "phase": "idle", "capabilities": self.active}
+        self.deadline = 0
+
+    def update(self, action):
+        if self.request is not None:
+            try:
+                response = json.loads(self.reply.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError):
+                response = None
+            if isinstance(response, dict) and response.get("id") == self.request["id"]:
+                self.request = None
+                self.view = {**self.view, "phase": "finished", "result": response}
+            elif monotonic() > self.deadline:
+                self.request = None
+                self.view = {**self.view, "phase": "timeout"}
+            return
+        if action in ("basic", "full"):
+            self.request = {"id": token_hex(16), "mode": action}
+            self.deadline = monotonic() + 345
+            self.view = {"build": self.view["build"], "capabilities": self.active,
+                         "phase": "running", "mode": action}
+        elif action == "restart-now" and self.view["phase"] == "finished":
+            return self.view["result"].get("restartNeeded") is True
+        return False
 
 
 def run_linked(pipe, target, session, context, install, directory, *, cli_executable, hold, daily, result,
@@ -627,11 +748,12 @@ def run_linked(pipe, target, session, context, install, directory, *, cli_execut
     applied = None
     sessions_seen = set()
     projects_seen = set()
-    known_runtime_ids = set()
     recorded = set()
     reported = None
     invalid_layout_since = None
     next_source_check = monotonic() + 1
+    check = CompatibilityCheck(progress, result["build"], features) if daily and progress else None
+    sent_check = None
 
     def drain_runtime_events():
         if events is None:
@@ -643,8 +765,8 @@ def run_linked(pipe, target, session, context, install, directory, *, cli_execut
                 return
             key = (event["conversation.id"], event["turn.id"], event["skill.name"],
                    event["skill.invocation_type"], event.get("skill.plugin_id"))
-            if key[0] in known_runtime_ids and key not in recorded:
-                panel.view.preferences.record(event)
+            if key[0] in panel.usage_chats and key not in recorded:
+                panel.record_usage_event(event)
                 recorded.add(key)
                 if key[0] in panel.audit_ids:
                     panel.next_scan = 0
@@ -667,6 +789,7 @@ def run_linked(pipe, target, session, context, install, directory, *, cli_execut
                     })["sessionId"]
                 context = isolated_context(pipe, session)
                 panel.observe(None)
+                panel.track_usage_scope()
                 applied = None
                 continue
             if not isinstance(message, dict):
@@ -677,6 +800,18 @@ def run_linked(pipe, target, session, context, install, directory, *, cli_execut
                     write_progress(progress, {"phase": "toolbar-stopped", "removed": result["removed"],
                                               "clientRunning": pipe.process.poll() is None})
                 return
+            if check:
+                if check.update(message.get("compatibilityAction")):
+                    if request_client_exit(pipe, session, context):
+                        result["restartConfirmed"] = True
+                        return
+                    check.view = {**check.view, "restartError":
+                                  "未能确认 Codex 已退出。请处理退出提示后重试，或从托盘退出并手动打开 Codex。"}
+                    if pipe.process.poll() is not None:
+                        return
+                if sent_check is not check.view or not message.get("hasCompatibility"):
+                    if toolbar_api(pipe, session, context, "setCompatibility", check.view):
+                        sent_check = check.view
             layout = message.get("layout") or {}
             invalid = (layout.get("state") in {"ambiguous-composer", "unexpected-composer",
                                                "unexpected-layout", "foreign-toolbar"}
@@ -691,15 +826,17 @@ def run_linked(pipe, target, session, context, install, directory, *, cli_execut
             owner = message.get("owner", "project")
             pending = message.get("request")
             panel.observe(observation)
-            known_runtime_ids.update(panel.audit_ids)
+            panel.track_usage_scope()
             drain_runtime_events()
             note = None
+            usage = None
             if pending is not None:
                 try:
                     if pending.get("action") in {"invoke", "prepare"} and not features["draft"]:
                         raise Blocked("此构建的原生 Skill 草稿待验收。")
                     reply = panel.dispatch(observation, pending)
                     note = reply.get("message")
+                    usage = reply.get("usageReport")
                     if "draft" in reply:
                         inserted = toolbar_api(pipe, session, context, "appendDraft",
                                                panel.context, reply["draft"], reply["mentions"], await_promise=True)
@@ -713,7 +850,8 @@ def run_linked(pipe, target, session, context, install, directory, *, cli_execut
                     note = str(exc)
             current = panel.snapshot(owner)
             if applied is not current or pending is not None:
-                if toolbar_api(pipe, session, context, "setView", current, note):
+                args = (current, note, usage) if pending and pending.get("action") == "usage-report" else (current, note)
+                if toolbar_api(pipe, session, context, "setView", *args):
                     applied = current
             if panel.project is not None:
                 projects_seen.add(panel.project)
@@ -747,6 +885,9 @@ def run_linked(pipe, target, session, context, install, directory, *, cli_execut
                            "expectedChatRestored": panel.thread == reopen if reopen is not None else None,
                            "savedProjectProfilePresent": project_has_settings, "mode": current["mode"],
                            "selected": len(current["selected"]), **result["backend"]}
+                if check:
+                    summary["activeCapabilities"] = check.active
+                    summary["checkRequest"] = check.request
                 if summary != reported and write_progress(progress, summary):
                     reported = summary
             sleep(0.35)
@@ -820,7 +961,8 @@ def without_inactive_skill_audit(contents, settings):
     try:
         port = urlsplit(url).port
         if port:
-            with create_connection(("127.0.0.1", port), timeout=0.2):
+            # Windows can take about two seconds to refuse an unused loopback port.
+            with create_connection(("127.0.0.1", port), timeout=4):
                 pass
     except ConnectionRefusedError:
         # An interrupted loader can leave its own block behind after the collector stops.
@@ -923,10 +1065,139 @@ def check_mount_interaction(pipe, session, context, install, mounted):
     return {"hitTargets": hit_targets, **checks}
 
 
+def check_catalog_filters(pipe, session, context):
+    """Exercise the actual search controls in the disposable update simulation."""
+    shared = {"name": "pdf", "category": "Office", "available": True, "discovery": True}
+    rows = [{**shared, "id": "a", "nativeName": "pdf", "equivalence": ["copy"]},
+            {**shared, "id": "b", "nativeName": "pdf", "equivalence": ["copy"]},
+            {**shared, "id": "c", "nativeName": "pdf:pdf", "plugin": "pdf@example"},
+            {**shared, "id": "d", "name": "settings", "manualUsage": "only",
+             "discovery": None, "disabledReason": "设置工具未开放（config_tools）"},
+            {**shared, "id": "e", "name": "another", "discovery": False, "disabledReason": "Codex 已禁用"}]
+    toolbar_api(pipe, session, context, "setView", {"skills": rows, "selected": [], "favorites": ["d"],
+                                                    "scope": "isolated", "owner": "project"}, None)
+    return evaluate(pipe, session, context, """(() => {
+        const root = document.querySelector("[data-personal-skills-native-toolbar]").shadowRoot;
+        const input = root.querySelector("input[type=search]");
+        const search = text => { input.value = text; input.dispatchEvent(new Event("input", {bubbles: true})); };
+        const list = root.querySelector("ul");
+        const names = () => [...list.querySelectorAll(".skill-title")].map(el => el.textContent).join(",");
+        const enabled = root.querySelector(".availability [data-mode=enabled]");
+        const disabled = root.querySelector(".availability [data-mode=disabled]");
+        if (enabled?.getAttribute("aria-pressed") !== "true" || !disabled?.getClientRects().length) return false;
+        root.querySelector("nav [data-category=Office]").click();
+        if (names() !== "pdf,pdf" || list.querySelectorAll(".entry-details").length !== 1 ||
+            list.querySelector(".disabled-reason") || list.textContent.includes("发现检查")) return false;
+        search("pdf:pdf");
+        if (names() !== "pdf" || !list.textContent.includes("pdf@example")) return false;
+        search("");
+        disabled.click();
+        if (names() !== "settings,another" || !list.textContent.includes("config_tools")) return false;
+        const manual = root.querySelector(".manual-filter");
+        manual.click();
+        if (names() !== "settings") return false;
+        root.querySelector('.browse-controls [aria-label="收藏"]').click();
+        search("settings");
+        if (names() !== "settings" || !list.querySelector("input[type=checkbox]")?.disabled) return false;
+        enabled.click();
+        if (names()) return false;
+        manual.click();
+        manual.click();
+        search("");
+        root.querySelector('.browse-controls [aria-label="收藏"]').click();
+        return true;
+    })()""")
+
+
+def check_diagnostic_entry(pipe, session, context, build):
+    check = CompatibilityCheck(Path("simulation.progress"), build, mount_state.MOUNT_ONLY)
+    toolbar_api(pipe, session, context, "setCompatibility", check.view)
+    opened = evaluate(pipe, session, context, """(() => {
+        const root = document.querySelector("[data-personal-skills-native-toolbar]").shadowRoot;
+        const dialog = root.querySelector("dialog.compatibility");
+        root.querySelector(".more").click();
+        const button = [...root.querySelectorAll(".more-menu button")].find(b => b.textContent === "兼容性诊断");
+        if (!button) return "missing-button";
+        if (button.disabled || !button.getClientRects().length) return "hidden-button";
+        button.click();
+        if (!dialog.open || dialog.querySelector("input").checked) return "dialog-not-ready";
+        const start = dialog.querySelector("footer .primary");
+        if (!start || !start.getClientRects().length) return "missing-start";
+        start.click();
+        return true;
+    })()""")
+    message = toolbar_api(pipe, session, context, "getRequest")
+    if opened is not True or message.get("compatibilityAction") != "basic" or message.get("request"):
+        raise ProbeError(f"基础模式诊断入口未通过（{opened}，请求={message.get('compatibilityAction')}）。")
+    check.update("basic")
+    toolbar_api(pipe, session, context, "setCompatibility", check.view)
+    waiting = evaluate(pipe, session, context, """(() => {
+        const root = document.querySelector("[data-personal-skills-native-toolbar]").shadowRoot;
+        const dialog = root.querySelector("dialog.compatibility");
+        return dialog.querySelector("footer .primary").disabled && dialog.querySelector("input").disabled;
+    })()""")
+    preview = {**check.view, "phase": "finished", "result": {"restartNeeded": True,
+               "capabilities": {**check.active, "session": True, "draft": True}}}
+    toolbar_api(pipe, session, context, "setCompatibility", preview)
+    point = evaluate(pipe, session, context, """(() => {
+        const root = document.querySelector("[data-personal-skills-native-toolbar]").shadowRoot;
+        const restart = root.querySelector("dialog.compatibility:not(.restart-confirm) footer .primary");
+        const confirm = root.querySelector(".restart-confirm");
+        if (!restart || !restart.getClientRects().length) return null;
+        restart.click();
+        if (!confirm.open || !confirm.textContent.includes("保存工作")) return null;
+        confirm.querySelector("button").click();
+        if (confirm.open || restart.disabled) return null;
+        restart.click();
+        const ok = confirm.querySelector(".primary");
+        ok.click();
+        if (!confirm.open) return null;  // Synthetic clicks must not confirm a restart.
+        const r = ok.getBoundingClientRect();
+        return {x: r.x + r.width / 2, y: r.y + r.height / 2};
+    })()""")
+    if not waiting or not point or toolbar_api(pipe, session, context, "getRequest").get("compatibilityAction"):
+        return False
+    # Wait for the isolated modal to be painted before dispatching real pointer input.
+    sleep(0.25)
+    click_in_client(pipe, session, point)
+    message = toolbar_api(pipe, session, context, "getRequest")
+    return message.get("compatibilityAction") == "restart-now"
+
+
+def simulate_update(package, directory, wait):
+    # Both launches use the isolated client. Only the temporary receipt is consulted.
+    receipts = directory / "simulation" / "receipts"
+    toolbar = (ROOT / "toolbar.js").read_bytes()
+    initial = mount_status(package, toolbar, simulation_root=receipts)
+    if not initial.get("basicEligible"):
+        raise ProbeError("模拟更新未进入基础模式。")
+    profile = mount_state.local_root()
+    with mount_state.isolated_profile(profile):
+        basic = run(directory, package=package, features=initial["capabilities"], integrated=True,
+                    wait=wait, hold=0, mount_check=True, profile=profile,
+                    toolbar_source=toolbar, simulate_update=True, interactive=True)
+    if not (mount_state.mount_passed(basic) and basic.get("catalogFilters") and basic.get("diagnosticEntry")
+            and basic.get("clientExited")):
+        return {"state": "simulation-failed", "stage": "basic", "evidence": basic}
+    workspace = directory / "diagnosis"
+    workspace.mkdir()
+    checked = auto_mount_check(package, workspace, wait=wait, proxy_port=None, prepare=True, check_mode="basic")
+    report = directory / "simulation.json"
+    report.write_text(json.dumps(checked), encoding="utf-8")
+    finish_mount_check(package, report, simulation_root=receipts)
+    restored = mount_status(package, toolbar, simulation_root=receipts)
+    passed = restored["nativeEligible"] and restored["capabilities"]["draft"]
+    return {"state": "simulation-passed" if passed else "simulation-failed",
+            "build": package["build"], "diagnosticEntry": True, "clientExited": True,
+            "catalogFilters": True, "initial": initial["capabilities"],
+            "diagnosis": checked["evidence"].get("acceptance"), "afterRestart": restored["capabilities"]}
+
+
 def run(directory, *, package, features, probe=False, candidate=False, screenshot=None, hold=8,
         wait=15, integrated=False, daily=False, progress=None, reopen=None, proxy_port=None,
         observe_skills=False, mount_check=False, profile=None, interactive=False,
-        toolbar_source=None, hot_reload=True, verify_acceptance=False, claim_test_message=None):
+        toolbar_source=None, hot_reload=True, verify_acceptance=False, claim_test_message=None,
+        check_mode=None, simulate_update=False):
     exe = Path(package["path"])
     build = package["build"]
     with ExitStack() as stack:
@@ -951,10 +1222,11 @@ def run(directory, *, package, features, probe=False, candidate=False, screensho
                 fixtures_ready = acceptance.prepare()
             except (Blocked, OSError, ValueError, KeyError, TypeError):
                 acceptance.checks["session"] = "fixture-setup-failed"
+            can_send = check_mode == "full" or (check_mode is None and mount_state.test_message_allowed(profile))
             if fixtures_ready:
                 reopen = acceptance.threads[0]
                 features = {"mount": True, "session": True, "draft": True, "audit": False, "nameDraft": True}
-                if mount_state.test_message_allowed(profile):
+                if can_send:
                     endpoint = f"/personal-skills-{token_hex(16)}/v1/logs"
                     try:
                         url, events = stack.enter_context(collector(endpoint_path=endpoint))
@@ -1068,13 +1340,16 @@ def run(directory, *, package, features, probe=False, candidate=False, screensho
 
             if mount_check:
                 result["mountChecks"] = check_mount_interaction(pipe, session, context, install, mounted)
+                if simulate_update:
+                    result["catalogFilters"] = check_catalog_filters(pipe, session, context)
+                    result["diagnosticEntry"] = check_diagnostic_entry(pipe, session, context, build)
                 if fixtures_ready:
                     try:
                         acceptance.verify(
                             lambda expression: evaluate(pipe, session, context, expression),
                             lambda method, *args, **kwargs: toolbar_api(
                                 pipe, session, context, method, *args, **kwargs),
-                            audit_events, lambda: mount_state.test_message_allowed(profile), claim_test_message,
+                            audit_events, lambda: can_send, claim_test_message,
                         )
                     except (Blocked, ProbeError, OSError, ValueError, KeyError, TypeError):
                         for check in ("session", "draft", "audit"):
@@ -1147,6 +1422,10 @@ def run(directory, *, package, features, probe=False, candidate=False, screensho
                     return disposed === true && !document.querySelector("[data-personal-skills-native-toolbar]") &&
                         !globalThis.__personalSkillsPrototype;
                 })()""")
+                if simulate_update and not daily and result.get("diagnosticEntry"):
+                    # Let the dismissed dialog leave the top layer before opening the File menu.
+                    sleep(0.35)
+                    result["clientExited"] = request_client_exit(pipe, session, context)
             elif mount_check:
                 result["removed"] = False
             elif "removed" not in result:
@@ -1156,7 +1435,7 @@ def run(directory, *, package, features, probe=False, candidate=False, screensho
                     raise ProbeError("工具栏节点未卸载。")
 
 
-def auto_mount_check(package, directory, *, wait, proxy_port, prepare, allow_send=False):
+def auto_mount_check(package, directory, *, wait, proxy_port, prepare, allow_send=False, check_mode=None):
     root = mount_state.local_root()
     source_path = ROOT / "toolbar.js"
     toolbar = source_path.read_bytes()
@@ -1170,7 +1449,8 @@ def auto_mount_check(package, directory, *, wait, proxy_port, prepare, allow_sen
             result = run(directory, package=package, features=mount_state.MOUNT_ONLY, integrated=True,
                          wait=wait, hold=0, proxy_port=proxy_port, mount_check=True, profile=root,
                          interactive=prepare, toolbar_source=toolbar, verify_acceptance=True,
-                         claim_test_message=lambda: mount_state.claim_test_message(
+                         check_mode=check_mode,
+                         claim_test_message=lambda: check_mode == "full" or mount_state.claim_test_message(
                              root, binding, explicit_retry=allow_send))
             desktop_package(package["fullName"])
             if mount_binding(package, source_path.read_bytes()) != binding:
@@ -1180,24 +1460,36 @@ def auto_mount_check(package, directory, *, wait, proxy_port, prepare, allow_sen
         except (ProbeError, OSError, ValueError, KeyError, TypeError) as exc:
             result = {"state": "mount-check-failed", "reason": str(exc)}
     return {"build": package["build"], "state": "mount-verified" if mount_state.mount_passed(result)
-            else result["state"], "identity": binding, "evidence": result}
+            else result["state"], "identity": binding, "evidence": result, "checkMode": check_mode}
 
 
-def finish_mount_check(package, report):
-    binding = mount_binding(package, (ROOT / "toolbar.js").read_bytes())
+def finish_mount_check(package, report, *, simulation_root=None):
+    toolbar = (ROOT / "toolbar.js").read_bytes()
+    binding = mount_binding(package, toolbar)
     result = json.loads(report.read_text(encoding="utf-8"))
     if not isinstance(result, dict) or result.get("identity") != binding:
         raise ProbeError("当前安装包或工具栏与隔离验收结果不一致。")
     evidence = result.get("evidence")
     if not isinstance(evidence, dict):
         raise ProbeError("隔离验收结果无效。")
-    root = mount_receipt_root()
+    root = simulation_root or mount_receipt_root()
     mount_state.ensure_local_root(root)
     passed = mount_state.mount_passed(evidence)
-    record = mount_state.save_attempt(root, binding, evidence, register=package["build"] not in manifest_builds())
+    ui = ui_binding(binding, toolbar)
+    previous = mount_state.local_attempt(root, binding, ui_binding=ui)
+    previous_passed = (previous and previous.get("registered") and
+                       mount_state.mount_passed(previous.get("evidence")))
+    manual = simulation_root is None and package["build"] in manifest_builds()
+    capabilities = mount_state.acceptance_capabilities(evidence) if passed else None
+    # A basic recheck skips sending. Keep a valid audit receipt for the same build and sources.
+    keep = previous_passed and (not passed or (result.get("checkMode") == "basic" and
+                            mount_state.acceptance_capabilities(previous["evidence"])["audit"]
+                            and capabilities["draft"]))
+    if not keep:
+        mount_state.save_attempt(root, binding, evidence, register=not manual, ui_binding=ui)
     state = "mount-verified" if passed else evidence.get("state", "mount-check-failed")
-    return {**result, "state": state, "registered": record["registered"],
-            "capabilities": mount_state.acceptance_capabilities(evidence) if passed else None}
+    return {**result, "state": state, "registered": passed and not manual,
+            "capabilities": capabilities, "keptPrevious": bool(keep)}
 
 
 def main():
@@ -1218,6 +1510,8 @@ def main():
     parser.add_argument("--name-draft-candidate", action="store_true",
                         help="test an exact Skill name in the isolated integrated candidate")
     parser.add_argument("--diagnostics", action="store_true", help="inspect the signed package and bundled CLI")
+    parser.add_argument("--simulate-update", action="store_true", help="test a new build in isolated data")
+    parser.add_argument("--check-mode", choices=("basic", "full"))
     parser.add_argument("--mount-status", action="store_true", help="read native mount approval")
     parser.add_argument("--finish-mount", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--auto-mount", action="store_true", help="verify native mounting with enrolled isolated data")
@@ -1236,7 +1530,10 @@ def main():
     args = parser.parse_args()
     if args.allow_test_message and not args.prepare_auto_mount:
         parser.error("--allow-test-message requires --prepare-auto-mount")
-    automatic_modes = (args.mount_status, args.auto_mount, args.prepare_auto_mount, args.finish_mount is not None)
+    if args.check_mode and (not args.prepare_auto_mount or args.allow_test_message):
+        parser.error("--check-mode requires an isolated manual check")
+    automatic_modes = (args.mount_status, args.auto_mount, args.prepare_auto_mount,
+                       args.finish_mount is not None, args.simulate_update)
     if any(automatic_modes) and (sum(automatic_modes) != 1
                       or args.probe or args.plain_probe or args.diagnostics or args.candidate
                       or args.integrated or args.daily or args.screenshot):
@@ -1264,13 +1561,16 @@ def main():
             build = package["build"]
             if args.daily:
                 check_release_window()
-            if args.mount_status:
+            if args.simulate_update:
+                result = simulate_update(package, Path(temp), args.wait)
+            elif args.mount_status:
                 result = mount_status(package, (ROOT / "toolbar.js").read_bytes())
             elif args.finish_mount is not None:
                 result = finish_mount_check(package, args.finish_mount)
             elif args.auto_mount or args.prepare_auto_mount:
                 result = auto_mount_check(package, Path(temp), wait=args.wait, proxy_port=args.proxy_port,
-                                          prepare=args.prepare_auto_mount, allow_send=args.allow_test_message)
+                                          prepare=args.prepare_auto_mount, allow_send=args.allow_test_message,
+                                          check_mode=args.check_mode)
             elif args.diagnostics:
                 result = compatibility_diagnostics(package, Path(temp), args.schema_baseline)
             elif args.plain_probe:
@@ -1286,10 +1586,10 @@ def main():
                 elif args.daily and build not in manifest_builds():
                     toolbar = (ROOT / "toolbar.js").read_bytes()
                     status = mount_status(package, toolbar)
-                    if not status["nativeEligible"]:
+                    if not (status["nativeEligible"] or status.get("basicEligible")):
                         raise ProbeError(status["reason"])
                     features = status["capabilities"]
-                    hot_reload = not status.get("automatic")
+                    hot_reload = status["nativeEligible"]
                 else:
                     features = verified_capabilities(build)
                 if args.name_draft_candidate:
@@ -1306,7 +1606,7 @@ def main():
         else:
             success = (args.probe or args.plain_probe or args.mount_status
                        or args.diagnostics and "schemaError" not in result
-                       or result.get("state") in {"mount-verified", "mount-check-skipped"}
+                       or result.get("state") in {"mount-verified", "mount-check-skipped", "simulation-passed"}
                        or result.get("state") == "mounted" and result.get("aboveComposer"))
             code = 0 if success else 2
         output = json.dumps(result, ensure_ascii=False, indent=2)

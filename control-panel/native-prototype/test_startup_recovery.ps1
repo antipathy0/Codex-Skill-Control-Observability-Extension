@@ -5,7 +5,7 @@ function Assert($condition, [string]$message) {
     if (!$condition) { throw $message }
 }
 
-$path = 'C:\Program Files\WindowsApps\OpenAI.Codex_test\app\ChatGPT.exe'
+$path = 'C:\Program Files\WindowsApps\OpenAI.Codex_test__2p2nqsd0c76g0\app\ChatGPT.exe'
 $package = @{ path = $path }
 $sid = 'test-owner'
 $session = 42
@@ -17,6 +17,13 @@ function Invoke-CimMethod($InputObject, $MethodName) {
 }
 
 $record = @{ SessionId = $session; ExecutablePath = $path; Owner = $sid; CommandLine = '"' + $path + '"' }
+$orphan = @{ ProcessId=101; SessionId=$session; ExecutablePath=$null; CommandLine=$record.CommandLine + ' --type=utility' }
+$unrelated = @{ ProcessId=102; SessionId=$session; ExecutablePath='C:\Other\ChatGPT.exe'; CommandLine='C:\Other\ChatGPT.exe' }
+$otherSession = @{ ProcessId=103; SessionId=43; ExecutablePath=$path; CommandLine=$record.CommandLine }
+$unreadable = @{ ProcessId=104; SessionId=$session; ExecutablePath=$null; CommandLine=$null }
+Assert ($null -eq (Select-CodexMainProcess @($orphan,$unrelated,$otherSession) $session)) 'Helpers and unrelated processes should not block startup.'
+Assert ((Select-CodexMainProcess @($orphan,$record) $session) -eq $record) 'An existing Codex main process should block startup.'
+Assert ((Select-CodexMainProcess @($unreadable) $session) -eq $unreadable) 'An unreadable local process should conservatively block startup.'
 Assert ($null -ne (Get-RecoveryArguments $record $package $session $sid)) 'An ordinary launch should qualify.'
 foreach ($arg in @('--proxy-server=http://127.0.0.1:7897', '--proxy-server="http://127.0.0.1:7897"')) {
     $record.CommandLine = '"' + $path + '" ' + $arg
@@ -65,6 +72,6 @@ Assert ($null -eq (Stop-UnshownCodex $sample $ticks @($record,$other) $package $
 Assert (!$sample.Stopped) 'The current process should be untouched.'
 $other.CommandLine += ' --type=renderer'
 $record.CommandLine += ' --proxy-server=http://127.0.0.1:7897'
-$options = Stop-UnshownCodex $sample $ticks @($record,$other) $package $session $sid
+$options = Stop-UnshownCodex $sample $ticks @($record,$other,$orphan) $package $session $sid
 Assert ($sample.Stopped -and $options.ProxyPort -eq 7897) 'A fresh supported process should hand off its proxy.'
 'Startup recovery checks passed.'

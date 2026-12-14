@@ -157,6 +157,17 @@ class AppServer:
         return response["data"][0]
 
 
+def invocation_time(record):
+    # A zero OTLP timestamp means the event has no usable clock.
+    for field in ("timeUnixNano", "observedTimeUnixNano"):
+        value = record.get(field)
+        if isinstance(value, (str, int)) and not isinstance(value, bool):
+            raw = str(value)
+            if raw.isascii() and raw.isdecimal() and len(raw) <= 20 and 0 < int(raw) < 2**64:
+                return {"time": raw, "timeSource": field}
+    return {"time": str(time.time_ns()), "timeSource": "received"}
+
+
 def otel_records(payload):
     for resource in payload.get("resourceLogs", []):
         for scope in resource.get("scopeLogs", []):
@@ -170,7 +181,7 @@ def otel_records(payload):
                 if attrs["skill.invocation_type"] not in ("explicit", "implicit"):
                     continue
                 event = {**{key: str(attrs[key])[:256] for key in fields},
-                         "time": str(record.get("timeUnixNano", ""))[:32]}
+                         **invocation_time(record)}
                 if attrs.get("skill.plugin_id"):
                     event["skill.plugin_id"] = str(attrs["skill.plugin_id"])[:256]
                 yield event

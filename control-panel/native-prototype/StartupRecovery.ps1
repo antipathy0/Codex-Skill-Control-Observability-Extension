@@ -1,3 +1,19 @@
+function Select-CodexMainProcess($records, [int]$sessionId) {
+    $records | Where-Object {
+        $_.SessionId -eq $sessionId -and $_.CommandLine -notmatch '\s--type=' -and
+        (!$_.ExecutablePath -or $_.ExecutablePath -like '*\WindowsApps\OpenAI.Codex_*__2p2nqsd0c76g0\app\ChatGPT.exe')
+    }
+}
+
+function Get-LocalCodexProcesses([int]$sessionId) {
+    Get-CimInstance Win32_Process -Filter "Name='ChatGPT.exe' AND SessionId=$sessionId"
+}
+
+function Test-RunningCodex {
+    $sessionId = (Get-Process -Id $PID).SessionId
+    return [bool](Select-CodexMainProcess (Get-LocalCodexProcesses $sessionId) $sessionId)
+}
+
 function Get-StartupRecoveryPackageCheck($previous) {
     $packageScript = Join-Path $PSScriptRoot 'Get-HostPackage.ps1'
     $package = & $packageScript -RegistrationOnly | ConvertFrom-Json
@@ -23,7 +39,7 @@ function Get-StartupRecoveryPackageCheck($previous) {
     $status = $output | ConvertFrom-Json
     $confirmed = & $packageScript -RegistrationOnly | ConvertFrom-Json
     if ($confirmed.fullName -ne $package.fullName -or $confirmed.path -ine $package.path) { return }
-    [pscustomobject]@{ Package = $package; Rules = $rules; Eligible = ($status.nativeEligible -eq $true) }
+    [pscustomobject]@{ Package = $package; Rules = $rules; Eligible = ($status.nativeEligible -eq $true -or $status.basicEligible -eq $true) }
 }
 
 function Get-RecoveryArguments($record, $package, [int]$sessionId, [string]$userSid) {
@@ -56,9 +72,7 @@ function Stop-UnshownCodex($candidate, [long]$startTicks, $records, $package, [i
     $record = $records | Where-Object ProcessId -eq $candidate.Id | Select-Object -First 1
     $options = Get-RecoveryArguments $record $package $sessionId $userSid
     if (!$options) { return }
-    $others = @($records | Where-Object { $_.ProcessId -ne $candidate.Id -and
-        ($_.ExecutablePath -ine $package.path -or !$_.CommandLine -or
-            $_.CommandLine -notmatch '\s--type=' -or $_.SessionId -ne $sessionId) })
+    $others = @(Select-CodexMainProcess $records $sessionId | Where-Object ProcessId -ne $candidate.Id)
     if ($others.Count) { return }
     # Pin the original process object and recheck its age and window immediately before stopping it.
     $null = $candidate.Handle

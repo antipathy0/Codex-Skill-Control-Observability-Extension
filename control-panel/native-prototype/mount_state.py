@@ -43,7 +43,7 @@ def directory_is_local(path):
     return True
 
 
-def local_attempt(root, binding):
+def local_attempt(root, binding, *, ui_binding=None):
     if not directory_is_local(root.parent) or not directory_is_local(root):
         return None
     path = receipt_path(root, binding)
@@ -51,7 +51,17 @@ def local_attempt(root, binding):
         note = json.loads(path.read_text(encoding="utf-8"))
     except (ValueError, OSError):
         return None
-    return note if isinstance(note, dict) and note.get("identity") == binding else None
+    if not isinstance(note, dict):
+        return None
+    if note.get("identity") == binding:
+        return note
+    # A UI edit can reuse only the capabilities proved by this exact package.
+    original = note.get("identity")
+    if (ui_binding and note.get("uiBinding") == ui_binding and isinstance(original, dict)
+            and all(original.get(key) == binding[key] for key in ("schema", "build", "package"))
+            and note.get("registered") is True and mount_passed(note.get("evidence"))):
+        return note
+    return None
 
 
 def mount_passed(evidence):
@@ -120,10 +130,12 @@ def ready(root):
     return directory_is_local(root.parent) and directory_is_local(root) and (root / "ready").is_file()
 
 
-def save_attempt(root, binding, evidence, *, register):
+def save_attempt(root, binding, evidence, *, register, ui_binding=None):
     passed = mount_passed(evidence)
     record = {"identity": binding, "at": datetime.now(timezone.utc).isoformat(),
               "registered": bool(register and passed), "evidence": evidence}
+    if record["registered"] and ui_binding:
+        record["uiBinding"] = ui_binding
     path = receipt_path(root, binding)
     with NamedTemporaryFile(dir=root, prefix=".receipt-", suffix=".tmp", delete=False) as stream:
         temp = Path(stream.name)

@@ -2,10 +2,12 @@
 
 from contextlib import contextmanager
 from dataclasses import replace
+from datetime import date, datetime, time, timedelta
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+import json
 from unittest.mock import patch
 
 from catalog import path_key, scan
@@ -13,6 +15,8 @@ from client_view import ClientView
 from controller import Preferences
 from native_panel import NativePanel
 from runtime import Blocked, otel_records
+from usage_report import summarize_usage
+from backfill_usage import backfill
 
 
 FIRST = "019aeed0-0001-7000-8000-001000000000"
@@ -56,8 +60,8 @@ class NativePanelTest(unittest.TestCase):
             def rpc(self, method, params):
                 if method == "thread/list":
                     assert params["currentAccountOnly"] is True
-                    return {"data": [{"id": thread} for thread in params["includedThreadIds"]
-                                     if thread in case.projects]}
+                    return {"data": [{"id": thread, "cwd": str(case.projects[thread])}
+                                     for thread in params["includedThreadIds"] if thread in case.projects]}
                 if method == "thread/read":
                     thread = params["threadId"]
                     return {"thread": {"id": thread, "cwd": str(case.projects[thread]),
@@ -85,6 +89,120 @@ class NativePanelTest(unittest.TestCase):
     def write(self, action, owner="project", **fields):
         scope = self.snap(owner)["scope"]
         return self.panel.dispatch(self.context, {"scope": scope, "owner": owner, "action": action, **fields})
+
+    def test_manual_guidance_reports_native_policy_and_author_notes(self):
+        project = self.projects[FIRST]
+        examples = (
+            ("native-manual", "Use only when explicitly requested.", False, True, "only"),
+            ("document-guidance", "Only use this skill when the user explicitly asks.", False, False, "recommended"),
+            ("requires-target", "First confirm the target branch before releasing.", False, False, "recommended"),
+            ("legacy-manual", "Prepare an outline.", True, False, "recommended"),
+            ("normal", "Use when writing documentation.", False, False, ""),
+        )
+        for name, instructions, legacy, native, expected in examples:
+            skill = project / ".agents" / "skills" / name / "SKILL.md"
+            skill.parent.mkdir()
+            legacy_field = "disable-model-invocation: true\n" if legacy else ""
+            skill.write_text(f"---\nname: {name}\ndescription: Test guidance.\n{legacy_field}---\n\n{instructions}\n",
+                             encoding="utf-8")
+            if native:
+                metadata = skill.parent / "agents" / "openai.yaml"
+                metadata.parent.mkdir()
+                metadata.write_text("policy:\n  allow_implicit_invocation: false\n", encoding="utf-8")
+        skills = {row["name"]: row for row in self.snap()["skills"]}
+        for name, _, legacy, native, expected in examples:
+            with self.subTest(skill=name):
+                self.assertEqual(skills[name]["manualUsage"], expected)
+                self.assertEqual(bool(skills[name]["manualReason"]), bool(expected))
+                self.assertEqual(skills[name]["effective"], "manual" if legacy or native else "auto")
+
+    def test_usage_report_reads_history_and_keeps_projects_separate(self):
+        self.snap()
+        self.panel.track_usage_scope()
+        prefs = Preferences(self.state)
+        today = date.today()
+        stamp = int(datetime.combine(today, time(12)).timestamp()) * 1_000_000_000
+        event = {"conversation.id": FIRST, "time": str(stamp), "turn.id": "one",
+                 "skill.name": "panel-fixture", "skill.invocation_type": "implicit"}
+        self.panel.record_usage_event(event)
+        self.panel.record_usage_event({**event, "skill.invocation_type": "explicit"})
+        prefs.record({**event, "conversation.id": THIRD, "turn.id": "other"})
+        prefs.record({**event, "conversation.id": "unattributed", "turn.id": "unknown"})
+        for index in range(201):
+            prefs.record({**event, "turn.id": str(index), "skill.invocation_type": "self_report"})
+        request = {"scope": self.panel.view.scope, "owner": "project", "action": "usage-report", "days": 30}
+        current = self.panel.dispatch(self.context, {**request, "reportScope": "project"})["usageReport"]
+        self.assertEqual([(r["manual"], r["automatic"], r["count"]) for r in current["skills"]], [(1, 0, 1)])
+        self.assertEqual(current["skills"][0]["skill"], "panel-fixture")
+        result = self.panel.dispatch(self.context, {**request, "reportScope": "all"})["usageReport"]
+        self.assertEqual(sum(r["count"] for r in result["skills"]), 3)
+        self.assertEqual(result["unattributed"], 1)
+        with self.assertRaises(Blocked):
+            self.panel.dispatch(self.context, {**request, "reportScope": "all", "days": 7})
+
+    def test_month_and_lifetime_ranking(self):
+        today = date(2026, 12, 14)
+        def event(name, turn, age):
+            stamp = int(datetime.combine(today - timedelta(days=age), time()).timestamp())
+            return {"conversation.id": FIRST, "turn.id": turn, "skill.name": name,
+                    "skill.invocation_type": "implicit", "time": str(stamp * 1_000_000_000)}
+        rows = [event("beta", "a", 29), event("beta", "b", 0), event("alpha", "c", 30),
+                {**event("beta", "a", 28), "skill.invocation_type": "explicit", "skill.id": "b"},
+                {**event("unknown", "d", 0), "time": "0"}, event("alpha", "e", 1),
+                {**event("beta", "f", 0), "skill.invocation_type": "self_report"}]
+        def report(days):
+            return summarize_usage(rows, days=days, project=None, chats={}, today=today,
+                                   skill_lookup=lambda *_: "b" if _[1] == "beta" else None)
+        month = report(30)
+        self.assertEqual([(r["skill"], r["count"]) for r in month["skills"]], [("beta", 2), ("alpha", 1)])
+        self.assertEqual(month["skills"][0]["manual"], 1)
+        self.assertEqual(month["undated"], 1)
+        total = report(0)
+        self.assertEqual([(r["skill"], r["count"]) for r in total["skills"]],
+                         [("alpha", 2), ("beta", 2), ("unknown", 1)])
+        self.assertEqual(total["undated"], 1)
+
+    def test_clock_priority_and_local_receipt_fallback(self):
+        fields = {"conversation.id": FIRST, "turn.id": SECOND, "skill.name": "panel-fixture",
+                  "skill.invocation_type": "implicit"}
+        def parse(**extra):
+            record = {"eventName": "codex.skill_invocation", **extra,
+                      "attributes": [{"key": k, "value": {"stringValue": v}} for k, v in fields.items()]}
+            return next(otel_records({"resourceLogs": [{"scopeLogs": [{"logRecords": [record]}]}]}))
+        self.assertEqual(parse(timeUnixNano="123", observedTimeUnixNano="456")["time"], "123")
+        self.assertEqual(parse(timeUnixNano="0", observedTimeUnixNano=456)["timeSource"], "observedTimeUnixNano")
+        with patch("runtime.time.time_ns", return_value=1797044230387000000):
+            for value in ("0", -1, None, "bad", 2**64):
+                row = parse(timeUnixNano=value)
+                self.assertEqual((row["time"], row["timeSource"]), ("1797044230387000000", "received"))
+
+    def test_backfill_matches_both_ids_preserves_valid_events_and_is_idempotent(self):
+        prefs = Preferences(self.state)
+        row = {"conversation.id": FIRST, "turn.id": SECOND, "skill.name": "panel-fixture",
+               "skill.invocation_type": "implicit", "time": "0"}
+        prefs.record(row)
+        prefs.record({**row, "conversation.id": THIRD})
+        prefs.record({**row, "time": "1797044230387000000"})
+        home = self.root / ".codex"
+        sessions = home / "sessions"
+        sessions.mkdir(parents=True)
+        path = sessions / f"rollout-test-{FIRST}_{THIRD}.jsonl"
+        events = [{"type": "session_meta", "payload": {"id": FIRST}},
+                  {"type": "event_msg", "timestamp": "2026-12-12T02:57:10.387Z",
+                   "payload": {"type": "task_started", "turn_id": SECOND}}]
+        path.write_text("\n".join(map(json.dumps, events)), encoding="utf-8")
+        before = prefs.audit_path.read_bytes()
+        self.assertEqual(backfill(prefs.audit_path, home), (1, 1))
+        self.assertEqual(prefs.audit_path.read_bytes(), before)
+        self.assertEqual(backfill(prefs.audit_path, home, apply=True), (1, 1))
+        self.assertEqual(backfill(prefs.audit_path, home, apply=True), (0, 1))
+        self.assertEqual(next(self.state.glob("audit-before-time-*.bak")).read_bytes(), before)
+        first, other, valid = prefs.audit_rows(limit=None)
+        self.assertEqual(first["timeSource"], "turn_started")
+        self.assertEqual(first["time"], "1797044230387000000")
+        self.assertEqual(other["time"], "0")
+        self.assertNotIn("timeSource", valid)
+        self.assertEqual(self.snap()["audit"][0]["timeMs"], 1797044230000)
 
     def test_bundled_cli_is_available_without_path_entry(self):
         executable = self.root / "resources" / "codex.exe"
@@ -151,6 +269,87 @@ class NativePanelTest(unittest.TestCase):
         self.assertIn("无法准确指定", self.fixture(self.snap())["draftIssue"])
         with self.assertRaisesRegex(Blocked, "无法按名称准确调用"):
             self.write("invoke", id=skill)
+
+    def test_plain_and_qualified_names_can_be_selected_and_invoked_independently(self):
+        project = self.projects[FIRST]
+        for source in (project / ".agents" / "skills" / "pdf-fixture",
+                       self.root / ".codex/plugins/cache/example/pdf-fixture/2/skills/pdf-fixture"):
+            source.mkdir(parents=True)
+            (source / "SKILL.md").write_text(f"---\nname: pdf-fixture\ndescription: {source.parent.parent.name}\n---\n",
+                                             encoding="utf-8")
+
+        @contextmanager
+        def qualified(directory):
+            with self.fake_server(directory) as server:
+                original = server.skills
+
+                def skills():
+                    data = original()
+                    for item in data["skills"]:
+                        if "plugins" in Path(item["path"]).parts:
+                            item["name"] = "pdf-fixture:pdf-fixture"
+                    return data
+
+                server.skills = skills
+                yield server
+
+        self.panel = self.make_panel(server=qualified, name_references=True)
+        rows = {r["nativeName"]: r for r in self.snap()["skills"] if r["name"] == "pdf-fixture"}
+        self.assertEqual(set(rows), {"pdf-fixture", "pdf-fixture:pdf-fixture"})
+        for name, item in rows.items():
+            self.assertFalse(item["disabledReason"])
+            self.assertNotIn("draftIssue", item)
+            self.assertTrue(self.write("invoke", id=item["id"])["draft"].startswith("$" + name + "\n"))
+            self.write("select", id=item["id"], selected=True)
+            self.write("favorite", id=item["id"], favorite=True)
+        self.assertEqual(set(self.snap()["favorites"]), {item["id"] for item in rows.values()})
+        self.assertEqual(set(self.write("prepare", quick=True)["draft"].splitlines()[0].split()), {"$pdf-fixture", "$pdf-fixture:pdf-fixture"})
+
+    def test_disabled_reasons_require_evidence_and_skip_stale_index(self):
+        system = self.root / ".codex/skills/.system/match-settings-to-the-task/SKILL.md"
+        system.parent.mkdir(parents=True)
+        system.write_text("---\nname: match-settings-to-the-task\ndescription: Test\n---\n", encoding="utf-8")
+        old = self.root / ".codex/plugins/cache/example/pdf-fixture/1/skills/pdf-fixture/SKILL.md"
+        (self.root / "skills-index.json").write_text(json.dumps({"skills": [{
+            "name": "pdf-fixture", "status": "indexed", "kind": "plugin", "source": {}, "path": str(old)
+        }]}), encoding="utf-8")
+        flags = {"enabled": False}
+
+        @contextmanager
+        def limited(directory):
+            with self.fake_server(directory) as server:
+                read = server.rpc
+                server.rpc = lambda method, args: ({"data": [{"name": "config_tools", **flags}]}
+                                                    if method == "experimentalFeature/list" else read(method, args))
+                server.skills = lambda: {"skills": [{"path": str(directory / ".agents/skills/panel-fixture/SKILL.md"),
+                                                     "name": "panel-fixture", "enabled": False}]}
+                yield server
+
+        self.panel = self.make_panel(server=limited)
+        rows = {r["name"]: r for r in self.snap()["skills"]}
+        self.assertNotIn("pdf-fixture", rows)
+        self.assertIn("config_tools", rows["match-settings-to-the-task"]["disabledReason"])
+        self.assertEqual(rows["panel-fixture"]["disabledReason"], "Codex 已禁用")
+        flags["enabled"] = True
+        self.panel = self.make_panel(server=limited)
+        item = next(r for r in self.snap()["skills"] if r["name"] == "match-settings-to-the-task")
+        self.assertEqual(item["disabledReason"], "Codex 未返回该入口")
+
+    def test_unavailable_discovery_preserves_local_browsing(self):
+        @contextmanager
+        def failing(directory):
+            with self.fake_server(directory) as server:
+                server.skills = lambda: {"skills": [], "errors": ["offline"]}
+                yield server
+
+        self.panel = self.make_panel(server=failing, name_references=True)
+        view = self.snap()
+        row = self.fixture(view)
+        self.assertFalse(view["discoveryReady"])
+        self.assertIsNone(row["discovery"])
+        self.assertFalse(row["disabledReason"])
+        with self.assertRaises(Blocked):
+            self.write("invoke", id=row["id"])
 
     def test_same_name_bundle_comparison_includes_resources_and_policy(self):
         project = self.projects[FIRST]
@@ -337,12 +536,18 @@ class NativePanelTest(unittest.TestCase):
         self.write("self-report", skill=" panel-fixture ")
         prefs = Preferences(self.state)
         self.assertEqual(prefs.audit_rows(), [])
-        for kind in ("explicit", "implicit"):
-            prefs.record({"conversation.id": FIRST, "skill.name": "panel-fixture", "turn.id": "observed",
-                          "skill.invocation_type": kind})
+        event = {"conversation.id": FIRST, "skill.name": "panel-fixture"}
+        for turn, kinds in (("manual-first", ("explicit", "implicit")),
+                            ("manual-last", ("implicit", "explicit")),
+                            ("auto-only", ("implicit", "implicit"))):
+            for kind in kinds:
+                prefs.record({**event, "turn.id": turn, "skill.invocation_type": kind})
         entries = self.snap()["audit"]
-        self.assertEqual([entry["kind"] for entry in entries], ["implicit", "explicit", "self_report"])
-        self.assertEqual(entries[-1], {"skill": "panel-fixture", "kind": "self_report", "turn": "latest-" + FIRST})
+        self.assertEqual([(entry["turn"], entry["kind"]) for entry in entries],
+                         [("auto-only", "implicit"), ("manual-last", "explicit"),
+                          ("manual-first", "explicit"), ("latest-" + FIRST, "self_report")])
+        self.assertEqual(entries[-1]["skill"], "panel-fixture")
+        self.assertEqual(len(prefs.audit_rows()), 6)
         self.context = {"thread": SECOND, "epoch": 2}
         self.assertEqual(self.snap()["audit"], [])
 
@@ -396,6 +601,12 @@ class NativePanelTest(unittest.TestCase):
         for record in otel_records(logs):
             prefs.record(record)
         self.assertEqual(self.snap()["recent"], [second_id])
+        prefs.record({**event, "skill.plugin_id": "first@local", "skill.invocation_type": "implicit"})
+        prefs.record({**event, "skill.plugin_id": "second@local", "skill.invocation_type": "implicit"})
+        entries = self.snap()["audit"]
+        self.assertEqual([(entry.get("plugin"), entry["kind"]) for entry in entries],
+                         [("second@local", "explicit"), ("first@local", "implicit"),
+                          (None, "explicit"), (None, "self_report")])
         self.context = {"thread": SECOND, "epoch": 2}
         self.assertEqual(self.snap()["recent"], [])
 
