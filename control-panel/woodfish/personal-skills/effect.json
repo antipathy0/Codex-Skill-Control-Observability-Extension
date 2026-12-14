@@ -1,9 +1,0 @@
-{
-  "name": "Personal Skills",
-  "description": "项目技能工具栏。需要目标版本与宿主通道通过兼容性验证。",
-  "version": 1,
-  "hosts": ["codex"],
-  "enabled": false,
-  "order": 90,
-  "params": {}
-}

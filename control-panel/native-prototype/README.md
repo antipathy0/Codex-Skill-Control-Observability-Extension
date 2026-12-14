@@ -1,86 +1,46 @@
-# Personal Skills 原生界面加载器原型
+# 启动与诊断
 
-工具栏直接挂在真实 Windows Codex 输入框根节点之前。布局回归入口保留六分类和既有静态索引。接入模式通过现有 Personal Skills 后端读取本机 Skill、还原项目偏好、叠加会话偏好，并准备原生输入框里的调用草稿。
+以下命令均从仓库根目录运行。首次构建请参阅[项目首页](../../README.md)。
 
-## 日常启动
+## 工具栏未出现
 
-日常可使用已接入加载器的同名 ChatGPT 快捷方式。接入和恢复见 [Windows 分享说明](../../SHARE-WINDOWS.md)。`dist/PersonalSkillsLauncher.exe` 是无控制台入口，会在后台调用 `Launch.ps1`，Python 加载器继续负责原生挂载和会话桥接。启动器从 Windows 注册包读取当前 Codex 路径并验证签名。隔离诊断使用系统默认网络。
+1. 如果 Codex 已经打开，启动器只会将已有窗口带到前台。保存工作、从托盘完全退出，再打开 `dist\PersonalSkillsLauncher.exe`。
+2. 运行 `& .\control-panel\native-prototype\Launch.ps1 -MountStatus` 查看各项能力。启动日志位于 `%LOCALAPPDATA%\PersonalSkills\launcher.log`。无法确认安装包或启动条件时，启动器会尝试打开普通 Codex。
+3. 仍看不到工具栏时，运行 `& .\dist\PersonalSkillsLauncher.exe -CheckCompatibility` 进行基础诊断。若更新后布局改变，参阅[兼容性记录](../../COMPATIBILITY.md)。
 
-无法核对启动条件、构建已明确停用或原生加载器无法启动时，使用 Windows 的注册应用入口打开普通 Codex。已经在运行的 Codex 会回到前台。需要原生挂载时，先从托盘完全退出普通 Codex，再用桌面入口启动。
+## 隔离诊断
 
-排查桌面快捷方式时，可以查看 `%LOCALAPPDATA%\PersonalSkills\launcher.log`。日志仅记录启动时间、启动器进程号、执行阶段和退出码。
+「更多 → 兼容性诊断」使用单独的客户端资料，首次登录后可重新诊断。基础诊断检查挂载、搜索、聊天与项目切换、草稿插入。选择「同时验证调用观测」将发送一条固定测试消息，核对 Skill 正文中的随机验收码及同轮显式事件。该选项仅对本次生效。
 
-`compatibility.json` 是构建和能力清单。已验签且未被停用的新构建通过窗口和输入框检查后，先以基础模式挂载，可搜索和浏览目录。聊天识别、草稿写入和调用观测依赖各自的验收结果。原生布局失效时，加载器清理工具栏，当前 Codex 窗口可继续使用。加载器在客户端正常退出后关闭私有管道。
+诊断结果改变可用功能时，先保存工作并等待运行中的任务结束，再选「立即重启 Codex」并确认。启动器等待客户端正常退出后重开一次。退出超时或无法识别菜单时，请手动退出并重开。
 
-日用启动在兼容构建上默认开启本地 Skill 调用记录。采集通过回环地址，保存 Skill 名称、调用方式、聊天及轮次标识、时间和可用的插件标识。统计使用本地核对得到的项目标识。事件时间依次取遥测时间、遥测观测时间和本机接收时间，并保存来源。当前配置已有遥测出口或无法打开采集时，Codex 继续启动，工具栏显示原因。使用 `Launch.ps1 -Daily -NoSkillAudit` 可关闭本次采集。正常退出会移除临时采集配置。
+隔离资料保存在 `%USERPROFILE%\.personal-skills\NativeMount`。本机验收记录位于 `control-panel/data/native-mount/`，绑定安装包标识与代码摘要。旧版命令写入的持续授权可通过移除隔离资料中的 `allow-compatibility-test-message` 撤销。
 
-从「更多 → 使用统计」查看当前项目或全部项目的 Skill 使用次数。横条按次数降序排列，悬停可查看手动和自动次数。「近一个月」包含今天和之前 29 个本地自然日。「总计」使用全部本地保留记录，含无法确定日期的调用。同一聊天、轮次和 Skill 只计一次，显式事件优先算手动。模型自报不计入统计。项目归属不明的调用仅在全部项目下计入。
+## 可选启动方式
 
-「最近一轮」展开后默认保留上一个有记录的历史轮次，其余收在「更早的轮次」。悬停轮次标题查看完整 ID 和时间来源。旧版本写入的缺失时间可从仓库根目录运行 `python -B control-panel/backfill_usage.py` 预览，追加 `--apply` 会备份并仅补齐能按聊天和轮次匹配的记录。补录时间取本机 Codex 日志的轮次开始时间，只作近似定位。读取压缩日志需要 Python 3.14 的 `compression.zstd`。
+- `& .\dist\PersonalSkillsLauncher.exe -Watch` 启动当前会话的监听器。加 `-ObserveOnly` 仅观察。使用 `& .\dist\PersonalSkillsLauncher.exe -StopWatching` 停止。监听器只尝试接手刚启动且尚未显示主窗口的受支持进程。
+- `& .\control-panel\native-prototype\Attach-ChatGPTShortcut.ps1 -Shortcut "已有快捷方式的完整路径.lnk" -Check` 检查兼容性。去掉 `-Check` 会备份并接入该快捷方式，改用 `-Restore` 可恢复。移动或删除源码前请先恢复快捷方式。
 
-手工登记或已通过本机挂载诊断的版本，从日常入口启动后，保存 `toolbar.js` 中由 `// ui:start` 和 `// ui:end` 标出的界面区块会触发热更新。可直接调整图标、样式、筛选及列表和统计展示。基础模式不热更。加载器会核对新工具栏的挂载位置，更新失败时保留上一份可用脚本。当前对话、输入框草稿、工具栏的折叠与搜索状态随更新保留。修改区块外的挂载、会话识别、草稿或重启逻辑，或修改加载器和共享后端，需要重新启动。本机诊断记录还会核对安装包、后端和界面区块之外的代码，关键改动需重新诊断。已经通过普通 Codex 入口打开的窗口需先正常退出，再从日常入口启动以建立私有管道。
+## 调用记录
 
-## 更新后的自动挂载验收
+采集器记录 Skill、调用方式、聊天和轮次标识、时间以及可用的插件和项目标识。若已有遥测配置或采集器不可用，请查看「最近一轮」的提示。采集缺失期间的调用不会自动补齐。
 
-普通入口的启动恢复可由 Windows 登录任务启动。在仓库根目录运行 `& .\dist\PersonalSkillsLauncher.exe -Watch` 也可手动开启，运行 `& .\dist\PersonalSkillsLauncher.exe -StopWatching` 可停止本次监听。加上 `-ObserveOnly` 可以只观察启动信号。
+「近一个月」包含今天及之前 29 个本地自然日。「总计」包含缺少日期的记录。无法确定项目的记录只计入全部项目。运行 `python -B control-panel/backfill_usage.py` 可预览旧记录的时间补录。追加 `--apply` 会先备份，再用匹配的本机轮次开始时间近似补齐缺失值。压缩日志需要 Python 3.14 的 `compression.zstd`。
 
-监听器使用普通权限定期查询本会话的进程列表。它只在观察到 Codex 从完全退出进入启动时请求接手。现有启动器核对已验签的安装包、兼容记录、用户、进程启动时间和窗口状态。只接受近期且尚未显示主窗口的普通启动，以及已支持的本地 HTTP 代理参数。接手后复用日用匿名管道，原生启动失败时由同一个入口回退。开始菜单对应的 Windows 注册入口和任务栏固定图标均已在日用构建 `26.1201.5006.0` 通过验收。
+## 开发与测试
 
-每次启动监听器后，首次进入空闲时会核对安装包签名和挂载资格。之后只比对 Windows 注册的安装包标识、路径和本地兼容记录的文件状态。安装包或本地兼容记录变化时重新核对。实际挂载前的启动器校验继续执行。
+- `control-panel/` 负责目录发现、偏好、App Server 通信和统计。日用模式直接读取本机 Skill，可选的 `skills-index.json` 补充分类。独立的静态布局测试需要该本地索引。
+- `control-panel/native-prototype/` 负责 Windows 启动、兼容检查与界面挂载。通过验收的日用实例支持热更新 `toolbar.js` 中由 `// ui:start` 与 `// ui:end` 标出的区块。修改其他逻辑后需要重启，关键代码变化可能需要重新诊断。
 
-### 按需诊断
+以下回归使用临时数据。JavaScript 语法检查需要 Node.js。
 
-日用启动和监听器都不会在更新后主动发起隔离验收。遇到未验收的构建，点击工具栏的「运行诊断」或「更多 → 兼容性诊断」。空白聊天也可以打开。首次使用请在隔离窗口登录，随后重新诊断。隔离资料保存在 `%USERPROFILE%\.personal-skills\NativeMount`。
+```powershell
+node --check control-panel/native-prototype/toolbar.js
+python -B -m unittest discover -s control-panel -p test_native_panel.py
+python -B -m unittest discover -s control-panel/native-prototype -p test_loader.py
+& .\control-panel\native-prototype\test_startup_recovery.ps1
+```
 
-- 默认基础诊断检查挂载位置、分类与搜索、聊天与项目切换、Skill 草稿插入。即使曾授权旧版自动验收，本次也不会发送消息。
-- 勾选「同时验证调用观测」后开始诊断，会在隔离聊天中发送一条固定测试消息，核对 Skill 正文中的随机验收码和同轮显式调用事件。勾选仅对本次有效。测试聊天由本地 App Server 准备并在结束时归档。
-- 关闭诊断面板后可从「更多」查看结果。当诊断结果改变了可用功能时，点击「立即重启 Codex」。先保存工作，等待运行中的任务结束，再选择「确认重启」。取消会保留当前窗口。确认后工具栏通过当前客户端的「文件」菜单请求正常退出，启动器在确认退出后重开一次。若无法识别退出命令或退出超时，请从托盘退出并手动打开 Codex。启动器不会强制结束日用窗口。
-- 工具栏不可见时，从仓库根目录运行 `& .\dist\PersonalSkillsLauncher.exe -CheckCompatibility` 进行基础诊断。常规启动仍须通过安装包签名和当前窗口布局检查。
+另可用 `& .\control-panel\native-prototype\Launch.ps1 -SimulateUpdate -Wait 120` 在隔离窗口模拟没有验收记录的构建。此操作使用临时记录，不发送消息。
 
-从本目录运行 `& .\Launch.ps1 -MountStatus` 查看当前资格和逐项结果。验收记录位于 Git 忽略的 `control-panel/data/native-mount/`，保存验收时的签名安装包标识、代码摘要和各项结果。`uiBinding` 用于仅有界面改动时复用原有能力，不增加任何验收项目。构建清单的明确配置（包括停用）优先。
-
-`& .\Launch.ps1 -SimulateUpdate -Wait 120` 使用当前安装包和隔离客户端模拟缺少记录的情况，检查基础模式、诊断入口、取消与确认操作、隔离客户端正常退出及再次启动后的基础验收。模拟只读写临时验收记录，最后按下次启动规则重新读取能力。不会发送消息或重启日用客户端。
-
-旧版命令 `-PrepareAutoMount -AllowTestMessage` 会保存本机授权。如需撤销，移除隔离资料下的 `allow-compatibility-test-message`。仅需基础诊断时使用 `& .\Launch.ps1 -PrepareAutoMount -CheckMode basic -Wait 180`。
-
-## 入口
-
-从此目录使用 PowerShell 运行：
-
-- `& .\Launch.ps1 -Integrated -Wait 360 -Hold 420` 打开真实 Codex 的临时测试资料。登录后选择一个有本地对话记录的项目，用工具栏搜索和测试 Skill。临时偏好和 Skill 审计由本次测试实例持有。
-- `& .\Launch.ps1 -Daily -Wait 120` 是日常入口。已有 Codex 窗口时将它恢复到前台。需要原生挂载时，从客户端正常退出后再次使用此入口。
-- `& .\Launch.ps1 -Diagnostics` 只读核对当前安装包、签名、随包 CLI 和原生资格，生成启动、会话和技能查询所用的 App Server schema 摘要。可传 `-SchemaBaseline <目录>` 比对之前的 schema 导出。
-- `& .\Launch.ps1 -PlainProbe -Wait 25` 用隔离资料启动真实普通 Codex，检测可见窗口后清理该测试实例。
-- `& .\Launch.ps1 -Probe` 用隔离资料核对受信新构建的私有管道、真实主窗口和页面状态。
-- `& .\Launch.ps1 -Candidate -Wait 150` 对尚未登记的签名构建执行隔离原生挂载验收。登录后打开聊天输入框，检查六类交互、位置、重复加载和卸载。可加 `-Integrated` 单独验收会话、草稿与调用事件。候选结果须人工核对后按能力登记。
-- `& .\Launch.ps1 -Wait 120 -Hold 15 -Screenshot .\native-toolbar.png` 等待真实输入框，挂载后检查按钮数、位置、分类交互和重复加载。截图只截工具栏及输入框上缘，路径必须尚不存在。测试完成后移除自有节点并退出测试实例。
-
-已登记的构建和独立能力见 [兼容性记录](../../COMPATIBILITY.md)。`26.1123.13983.0` 用经过发现核对的唯一 `$技能名` 填入草稿，可使用 `-Candidate -Integrated -NameDraftCandidate` 复测这条路线。普通候选验收在包上下文内启动签名应用，使用全新的应用资料和 Codex 数据目录。自动挂载验收使用单独保留的隔离资料。CDP 走两个继承的匿名管道。窗口目标和页面顶层地址都通过验证后，渲染脚本在独立执行上下文运行。关闭管道会结束本次测试启动。脚本遇到多个可见输入框或自有标记冲突时撤下工具栏。
-
-## 配置、调用与回滚
-
-- 已活动的本地对话由当前构建侧栏的活动会话标识提供。后端使用当前账号的会话列表和 `thread/read` 核对目录。上下文变更后作废旧操作。没有可核对的已保存对话时，仍可查看技能目录。
-- 项目配置保存在本地偏好文件。会话覆盖继承项目设置，随后可以独立修改模式、选中项和策略。会话覆盖跟随本地会话 ID 持久化。
-- 搜索栏默认显示「已启用」。切到「未启用」可查看配置禁用、插件停用、工具栏偏好跳过、等待同步或 Codex 未返回入口等原因。开关只筛选列表，不更改 Codex 配置。两种状态都可叠加搜索、六分类、手动调用筛选、收藏和最近使用。无法取得发现清单时按本地配置浏览，未经核对的入口不能填入。
-- 同名 Skill 按正文、资源、工具上下文和调用策略区分，等价副本合并显示。历史索引不会创建虚假入口，失效收藏可在「未启用」的收藏列表清理。填入时重新核对 Codex 返回的完整名称，如 `$pdf` 与 `$pdf:pdf`。仍无法区分来源时请使用原生选择器。草稿由用户发送。
-- 「停用工具栏」移除自有节点和监听器。日常实例在停用后由原启动器保留私有管道，直到用户在客户端正常退出。关闭启动程序可能同时结束它创建的客户端。恢复原启动方式时从开始菜单打开 Codex。
-
-## Woodfish 对照
-
-- Windows 启动器在 Store 包上下文里带调试参数运行客户端。本原型沿用了包上下文这一步，传输采用 Windows 匿名管道。直接从外部启动测试期间可以获得浏览器版本，但枚举真实窗口超时。包上下文内实际取得 `app://-/index.html` 并创建执行上下文。[Woodfish Windows 启动器](https://github.com/woodfishhhh/Woodfish-Theme/blob/1b0502009b8947d11c31770cce25be1762e5d3c1/apps/cli/src/platform/windows.ts#L132-L160) · [Electron 调试处理器](https://github.com/electron/electron/blob/main/shell/browser/electron_browser_main_parts.cc) · [Chromium Windows 管道](https://chromium.googlesource.com/chromium/src/+/main/chrome/test/chromedriver/pipe_builder.cc)
-- Woodfish 筛选唯一的主页面地址，接上渲染会话，用当前页求值和新文档脚本处理加载。本原型用同一个公开观察到的主页面地址检查顶层页面，由 DOM 观察器重新定位输入框，并在停用时清理自己的节点和事件。[窗口筛选](https://github.com/woodfishhhh/Woodfish-Theme/blob/1b0502009b8947d11c31770cce25be1762e5d3c1/apps/cli/src/cdp/targets.ts#L47-L50) · [渲染时序](https://github.com/woodfishhhh/Woodfish-Theme/blob/1b0502009b8947d11c31770cce25be1762e5d3c1/apps/cli/src/inject/watcher.ts#L274-L320)
-- 两种对话布局均用 `data-codex-composer-root`。本机安装包的前端资源仍有这一标记及 `data-composer-body`。挂载使用可见、唯一的根节点，在普通文档流中插入兄弟节点，避免覆盖输入框和原生按钮。[Woodfish 输入框定位](https://github.com/woodfishhhh/Woodfish-Theme/blob/1b0502009b8947d11c31770cce25be1762e5d3c1/apps/chatgpt-app/src/selectors.ts#L93-L139)
-
-## 本机验证
-
-2026 年 11 月 30 日，手动登录隔离的真实 Codex 实例后，检测到一个可见输入框，六个按钮的边界位于输入框上方。学习分类展开显示四条索引项，收起后列表隐藏。重复加载时只有一个工具栏节点。测试结束后自有节点卸载通过。
-
-同日复测了六个分类的展开与收起。按索引去重后的条目数分别为学习 4、开发 39、研究 7、办公 20、设计 11、管理 31。所有按钮中心均能命中工具栏，重复加载和卸载再次通过。
-
-截图仍未验收。实际位图没有同时匹配两枚工具栏绘制标记，加载器据此拒绝保存裁切后的图像。临时标记和裁切在 125% 缩放的独立 Chromium 画面已通过验证。
-
-## 共享后端接入复核
-
-- 在当前账号两条真实项目会话上，经 App Server 核对目录后，使用临时偏好文件验证 A→B→A、不同项目独立设置、会话覆盖和重新启动后端后恢复。原用户偏好文件保持不变。
-- 独立 App Server 在测试项目中核对了精确的单 Skill 发现允许列表。已使用受控测试模型的现有回归确认显式技能运行和实际 OTLP 事件。联动 Chromium 夹具另核对了两种主题颜色方案、原生标记的粘贴数据、保留已有草稿、旧请求失效和卸载。真实桌面视觉效果与模型调用仍要分别验证。
-- 隔离的真实 Codex 已重新打开两次。新集成的测试等待最终返回登录页，原生联动、手动发送、原生会话内强制隔离、日常资料启动与重启尚未完成验收。
+Windows 包上下文启动和输入框定位参考了 Woodfish 的[启动器](https://github.com/woodfishhhh/Woodfish-Theme/blob/1b0502009b8947d11c31770cce25be1762e5d3c1/apps/cli/src/platform/windows.ts)及[选择器](https://github.com/woodfishhhh/Woodfish-Theme/blob/1b0502009b8947d11c31770cce25be1762e5d3c1/apps/chatgpt-app/src/selectors.ts)。

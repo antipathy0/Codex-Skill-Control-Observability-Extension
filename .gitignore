@@ -1,8 +1,6 @@
 # Local Codex inventory and runtime state
 /skills-index.json
 /control-panel/data/
-/control-panel/injector-prototype/local-install/
-webview-data/
 preferences.json
 preferences.lock
 audit.jsonl

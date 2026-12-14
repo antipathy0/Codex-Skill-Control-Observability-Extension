@@ -1,2 +1,0 @@
-# The local launchers validate these resources by their exact SHA-256 bytes.
-/control-panel/injector-prototype/bundle/* -text
