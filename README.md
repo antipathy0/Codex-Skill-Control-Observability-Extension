@@ -2,6 +2,8 @@
 
 在 Windows 版 Codex 的输入框上方搜索、选择和调用 Skill，并查看每轮实际记录到的调用。安装和更新 Skill 仍由 Codex 或第三方管理器负责。项目沿用 `PersonalSkillsLauncher.exe` 作为启动器文件名。
 
+<img width="810" height="580" alt="image" src="https://github.com/user-attachments/assets/a140ef81-996a-4b7f-a55a-3fd4e1942d0c" />
+
 ## 从源码启动
 
 需要 Microsoft Store 版 Codex、Windows PowerShell、Python 3.11 或更高版本（含 `python.exe` 和 `pythonw.exe`），以及 .NET Framework 自带的 C# 编译器。请在仓库根目录运行以下命令。
