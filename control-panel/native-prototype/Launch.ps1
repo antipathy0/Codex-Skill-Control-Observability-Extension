@@ -115,7 +115,7 @@ function Start-CodexWithOptions($package) {
 }
 
 function Get-MountStatus($package) {
-    $python = Get-Command python.exe -CommandType Application | Select-Object -First 1 -ExpandProperty Source
+    $python = Get-SkillBarPython 'python.exe'
     $loader = Join-Path $PSScriptRoot 'loader.py'
     $response = & $python -X utf8 -B $loader --mount-status --expected-package $package.fullName
     if ($LASTEXITCODE -ne 0) { throw '原生挂载状态核对失败。' }
@@ -184,7 +184,7 @@ try {
         exit 0
     }
     if ($Diagnostics) {
-        $diagnosticPython = Get-Command python.exe -CommandType Application | Select-Object -First 1 -ExpandProperty Source
+        $diagnosticPython = Get-SkillBarPython 'python.exe'
         $options = @('-X','utf8','-B',(Join-Path $PSScriptRoot 'loader.py'),
                      '--diagnostics','--expected-package',$package.fullName)
         if ($SchemaBaseline) { $options += @('--schema-baseline', [IO.Path]::GetFullPath($SchemaBaseline)) }
@@ -243,7 +243,7 @@ try {
     }
 
     try {
-        $python = Get-Command $pythonName -CommandType Application | Select-Object -First 1 -ExpandProperty Source
+        $python = Get-SkillBarPython $pythonName
         $launch = @{ PackageFamilyName = $package.family; AppId = 'App'
                      Command = $python; Args = $arguments; PreventBreakaway = $true }
         if ($Daily) { '{"phase":"worker-requested"}' }
@@ -296,7 +296,7 @@ try {
             if ($mountCheck -and $result.identity) {
                 # Store package virtualization can reject a same-folder rename. Publish
                 # from the ordinary launcher after validating the worker's receipt.
-                $publisher = Get-Command python.exe -CommandType Application | Select-Object -First 1 -ExpandProperty Source
+                $publisher = Get-SkillBarPython 'python.exe'
                 $published = & $publisher -X utf8 -B $entry --expected-package $package.fullName --finish-mount $report
                 $publishCode = $LASTEXITCODE
                 if ($CheckCompatibility) {
@@ -305,7 +305,7 @@ try {
                     $message = if ($outcome.capabilities.draft) { '基础诊断通过。完全退出 Codex 并重新打开后生效。' }
                     elseif ($outcome.capabilities.mount) { '工具栏挂载通过，聊天或草稿待验证。请核对隔离登录状态后重试。' }
                     else { '诊断未通过。请在隔离窗口登录并打开聊天后重试。' }
-                    [void][Windows.Forms.MessageBox]::Show($message, 'Personal Skills · 兼容性诊断')
+                    [void][Windows.Forms.MessageBox]::Show($message, 'Codex Skill Bar · 兼容性诊断')
                 }
                 $published
                 exit $publishCode
@@ -358,7 +358,7 @@ try {
     if ($locked) { $mutex.ReleaseMutex() }
     if ($mutex) { $mutex.Dispose() }
     if ($restartReady) {
-        $launcher = Join-Path $PSScriptRoot '../../dist/PersonalSkillsLauncher.exe'
+        $launcher = Join-Path $PSScriptRoot '../../dist/CodexSkillBar.exe'
         $relaunch = @{FilePath=$launcher; WindowStyle='Hidden'}
         $options = @()
         if ($ProxyPort) { $options += "-ProxyPort $ProxyPort" }

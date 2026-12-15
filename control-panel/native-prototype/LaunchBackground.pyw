@@ -21,7 +21,7 @@ def main():
         if result.returncode == 0:
             return 0
         error = result.stdout.strip()[-2000:] or f"启动器退出，错误代码 {result.returncode}。"
-    ctypes.windll.user32.MessageBoxW(None, error, "Personal Skills 工具栏启动失败", 0x10)
+    ctypes.windll.user32.MessageBoxW(None, error, "Codex Skill Bar 启动失败", 0x10)
     return 1
 
 

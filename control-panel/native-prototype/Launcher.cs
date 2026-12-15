@@ -5,6 +5,12 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 
+[assembly: System.Reflection.AssemblyTitle("Codex Skill Bar")]
+[assembly: System.Reflection.AssemblyProduct("Codex Skill Bar")]
+[assembly: System.Reflection.AssemblyCompany("antipathy0")]
+[assembly: System.Reflection.AssemblyVersion("0.1.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("0.1.0.0")]
+
 internal static class Launcher
 {
     private static readonly Regex LaunchStage = new Regex(
@@ -16,17 +22,25 @@ internal static class Launcher
     [STAThread]
     private static int Main(string[] args)
     {
+        // Keep a named handle for the installer, allowing multiple launcher commands.
+        using (var marker = new System.Threading.Mutex(false, @"Local\CodexSkillBar.Installed"))
+            return Run(args);
+    }
+
+    private static int Run(string[] args)
+    {
         Record("launcher-started");
         try
         {
             string source = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,
                 @"..\control-panel\native-prototype"));
+            bool status = args.Length == 1 && args[0].Equals("-MountStatus", StringComparison.OrdinalIgnoreCase);
             bool observe = args.Length == 2 && args[1].Equals("-ObserveOnly", StringComparison.OrdinalIgnoreCase);
             bool watch = (args.Length == 1 || observe) && args[0].Equals("-Watch", StringComparison.OrdinalIgnoreCase);
             bool stop = args.Length == 1 && args[0].Equals("-StopWatching", StringComparison.OrdinalIgnoreCase);
             string script = Path.Combine(source, watch || stop ? "Watch-CodexStartup.ps1" : "Launch.ps1");
             if (!File.Exists(script))
-                throw new FileNotFoundException("Keep the EXE in the project's dist folder. The launcher script was not found.", script);
+                throw new FileNotFoundException("Launcher script missing. Reinstall Codex Skill Bar or rebuild the source checkout.", script);
 
             foreach (string arg in args)
                 if (!Regex.IsMatch(arg, @"\A[-a-zA-Z0-9]+\z"))
@@ -35,8 +49,8 @@ internal static class Launcher
             var start = new ProcessStartInfo
             {
                 FileName = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"),
-                Arguments = "-NoProfile -NonInteractive -File \"" + script + "\"" +
-                    (watch ? (observe ? " -ObserveOnly" : "") : stop ? " -Stop"
+                Arguments = "-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File \"" + script + "\"" +
+                    (watch ? (observe ? " -ObserveOnly" : "") : stop ? " -Stop" : status ? " -MountStatus"
                         : " -Background -Daily -Wait 120 " + String.Join(" ", args)),
                 WorkingDirectory = source,
                 UseShellExecute = false,
@@ -67,7 +81,7 @@ internal static class Launcher
                 string message = errors.GetAwaiter().GetResult().Trim();
                 if (String.IsNullOrEmpty(message))
                     message = lastStatus ?? ("Exit code " + process.ExitCode);
-                ShowError(message.Length > 2000 ? message.Substring(0, 2000) : message);
+                if (!status) ShowError(message.Length > 2000 ? message.Substring(0, 2000) : message);
                 return process.ExitCode;
             }
         }
@@ -84,7 +98,7 @@ internal static class Launcher
         try
         {
             string directory = Path.Combine(Environment.GetFolderPath(
-                Environment.SpecialFolder.LocalApplicationData), "PersonalSkills");
+                Environment.SpecialFolder.LocalApplicationData), "CodexSkillBar");
             Directory.CreateDirectory(directory);
             string log = Path.Combine(directory, "launcher.log");
             if (stage == "launcher-started" && File.Exists(log) && new FileInfo(log).Length > 65536)
@@ -98,6 +112,6 @@ internal static class Launcher
 
     private static void ShowError(string message)
     {
-        MessageBox(IntPtr.Zero, message, "Personal Skills — Codex 启动失败", 0x10);
+        MessageBox(IntPtr.Zero, message, "Codex Skill Bar — 启动失败", 0x10);
     }
 }

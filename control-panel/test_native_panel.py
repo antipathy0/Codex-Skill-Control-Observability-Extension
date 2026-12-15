@@ -24,6 +24,30 @@ SECOND = "019aeed0-0002-7000-8000-002000000000"
 THIRD = "019aeed0-0003-7000-8000-003000000000"
 
 
+class FreshCatalogTests(unittest.TestCase):
+    def test_clean_install_categories_and_index_precedence(self):
+        examples = [
+            ("teach", "", "Learning"), ("code-review", "Review PDF", "Development"),
+            ("citation-verification", "", "Research"), ("pdf", "Review code", "Office"),
+            ("web-design-guidelines", "", "Design"), ("helper", "管理会议日程", "Management"),
+            ("preview", "Quick preview", "未分类"), ("custom", "生成电子表格", "Office"),
+        ]
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            for name, description, _ in examples:
+                path = root / ".agents" / "skills" / name / "SKILL.md"
+                path.parent.mkdir(parents=True)
+                path.write_text(f"---\nname: {name}\ndescription: '{description}'\n---\n", encoding="utf-8")
+            def categories():
+                rows, _, _ = scan(root / "project", market=root, user_root=root)
+                return {row.name: row.category for row in rows if root in row.path.parents}
+            self.assertEqual(categories(), {name: expected for name, _, expected in examples})
+            index = {"skills": [{"path": str(path), "name": "custom", "category": "Design",
+                                 "kind": "local", "status": "installed"}]}
+            (root / "skills-index.json").write_text(json.dumps(index), encoding="utf-8")
+            self.assertEqual(categories()["custom"], "Design")
+
+
 class NativePanelTest(unittest.TestCase):
     def setUp(self):
         temporary = TemporaryDirectory(ignore_cleanup_errors=True)

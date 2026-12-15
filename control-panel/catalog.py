@@ -21,6 +21,39 @@ POLICIES = {"auto": "自动调用", "manual": "仅手动调用", "off": "禁用"
 MARKET_ROOT = Path(__file__).resolve().parent.parent
 
 
+# Offline fallback for installations without the optional personal inventory.
+# Match whole Latin tokens (e.g. "pr" must not match "presentation").
+_CATEGORY_WORDS = {
+    "Learning": "learn learning teach teaching tutor tutoring flashcards quiz exam exercises curriculum lesson 学习 教学 课程 练习 复习 考试",
+    "Development": "development developer code coding debug debugging bugs programming python git github commit pull-request pr tdd test tests api cli sql refactor react scaffold 编程 代码 开发 调试 测试 数据库",
+    "Research": "research search browse browser citation citations references verify arxiv papers scholar literature web-search find-skills 研究 调研 搜索 检索 文献 论文 引用",
+    "Office": "office pdf docx documents document docs word excel xlsx spreadsheets spreadsheet sheets slides pptx presentation presentations powerpoint email gmail mail csv 办公 文档 表格 幻灯片 演示文稿 邮件",
+    "Design": "design image images imagegen video creative writing illustration prototype figma icons drawio diagram diagrams visual ui ux 设计 创作 写作 图片 绘图 插画 视频 原型",
+    "Management": "management manage planning plan tasks task-manager workflows calendar agenda meetings project-management productivity reminders organize 管理 规划 计划 任务 日程 会议 提醒",
+}
+
+
+def _word_pattern(words):
+    return re.compile("|".join(
+        r"(?<![a-z0-9])" + re.escape(word) + r"(?![a-z0-9])" if word.isascii() else word
+        for word in sorted(words.split(), key=len, reverse=True)
+    ))
+
+
+_CATEGORY_PATTERNS = {key: _word_pattern(words) for key, words in _CATEGORY_WORDS.items()}
+
+
+def infer_category(name, description):
+    # Prefer a specific name over incidental examples in a long description.
+    for text in (name, description[:1024]):
+        text = text.casefold().replace("_", "-")
+        scores = {key: len(set(pattern.findall(text))) for key, pattern in _CATEGORY_PATTERNS.items()}
+        best = max(scores, key=scores.get)
+        if scores[best] and list(scores.values()).count(scores[best]) == 1:
+            return best
+    return "未分类"
+
+
 def path_key(path):
     return os.path.normcase(str(Path(str(path).removeprefix("\\\\?\\")).resolve()))
 
@@ -272,6 +305,8 @@ def scan(project, market=MARKET_ROOT, user_root=None, *, codex_home=None, discov
                 row = plugin_index.get((source, plugin_name, name), {})
         category = row.get("category") or (plugin.split("@")[0][9:].title() if
                                             plugin.endswith("@personal-skills") else "未分类")
+        if category == "未分类" and not row.get("category"):
+            category = infer_category(name, str(meta.get("description") or row.get("description", "")))
         available = info.get("active", True)
         active = available
         for rule in rules:
