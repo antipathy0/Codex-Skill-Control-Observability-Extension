@@ -1,6 +1,7 @@
 # Codex-Skill-Control-Observability-Extension
 
 在 Windows 版 Codex 的输入框上方搜索、选择和调用 Skill，并查看每轮实际记录到的调用。安装和更新 Skill 仍由 Codex 或第三方管理器负责。项目沿用 `PersonalSkillsLauncher.exe` 作为启动器文件名。
+![Uploading image.png…]()
 
 ## 从源码启动
 
