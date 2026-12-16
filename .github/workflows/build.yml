@@ -7,6 +7,9 @@ jobs:
   build:
     runs-on: windows-latest
     steps:
-      - name: Hello CL
-        run: echo "Hello Github Actions!"
+      - name: Checkout source
+        uses: actions/checkout@v6
+
+      - name: List files
+        run: Get-ChildItem
  
