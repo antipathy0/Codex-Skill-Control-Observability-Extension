@@ -15,4 +15,14 @@ jobs:
 
       - name: Inspect packaging
         run: Get-ChildItem packaging -Recurse
+      - name: Check C# Compiler
+        shell: pwsh
+        run: |
+          $compiler = "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+
+          if (!(Test-Path $compiler)) {
+              throw "C# compiler not found"
+          }
+
+          Write-Host "Compiler: $compiler"
  
