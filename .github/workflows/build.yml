@@ -27,5 +27,12 @@ jobs:
       - name: Check Inno Setup
         run: |
           Get-ChildItem "C:\Program Files*" -Directory |
-            Get-ChildItem -Directory -Filter "Inno Setup*"
+            Get-ChildItem -Directory -Filter "Inno Setup*" |
+            ForEach-Object {
+              $iscc = Join-Path $_.FullName "ISCC.exe"
+              if (Test-Path $iscc) {
+                Write-Host $iscc
+                (Get-Item $iscc).VersionInfo.ProductVersion
+              }
+            }
  
