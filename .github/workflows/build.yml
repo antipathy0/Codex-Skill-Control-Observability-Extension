@@ -15,14 +15,17 @@ jobs:
 
       - name: Inspect packaging
         run: Get-ChildItem packaging -Recurse
-      - name: Check C# Compiler
-        shell: pwsh
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Check Python
+        run: python --version
+
+      - name: Check Inno Setup
         run: |
-          $compiler = "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
-
-          if (!(Test-Path $compiler)) {
-              throw "C# compiler not found"
-          }
-
-          Write-Host "Compiler: $compiler"
+          Get-ChildItem "C:\Program Files*" -Directory |
+            Get-ChildItem -Directory -Filter "Inno Setup*"
  
