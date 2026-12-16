@@ -11,5 +11,5 @@ jobs:
         uses: actions/checkout@v6
 
       - name: List files
-        run: Get-ChildItem
+        run: Get-ChildItem packaging -Recurse
  
