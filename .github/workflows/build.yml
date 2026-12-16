@@ -10,9 +10,6 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@v6
 
-      - name: List files
-        run: Get-ChildItem 
-
       - name: Inspect packaging
         run: Get-ChildItem packaging -Recurse
 
@@ -20,19 +17,38 @@ jobs:
         uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-
-      - name: Check Python
-        run: python --version
-
-      - name: Check Inno Setup
+      
+      
+      - name: Install Inno Setup
         run: |
-          Get-ChildItem "C:\Program Files*" -Directory |
-            Get-ChildItem -Directory -Filter "Inno Setup*" |
-            ForEach-Object {
-              $iscc = Join-Path $_.FullName "ISCC.exe"
-              if (Test-Path $iscc) {
-                Write-Host $iscc
-                (Get-Item $iscc).VersionInfo.ProductVersion
-              }
-            }
+          $url = "https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe"
+          $installer = "$env:RUNNER_TEMP\inno.exe"
+
+          Invoke-WebRequest -Uri $url -OutFile $installer
+
+          $sig = Get-AuthenticodeSignature $installer
+
+          if ($sig.Status -ne "Valid" -or
+              $sig.SignerCertificate.Subject -notmatch "CN=Pyrsys B\.V\.") {
+              throw "Invalid installer signature"
+          }
+
+          $process = Start-Process `
+            -FilePath $installer `
+            -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /ALLUSERS" `
+            -Wait -PassThru
+
+          if ($process.ExitCode -ne 0) {
+              throw "Installation failed"
+          }
+
+          $iscc = "C:\Program Files\Inno Setup 7\ISCC.exe"
+
+          if (!(Test-Path $iscc)) {
+              throw "ISCC not found"
+          }
+
+          Write-Host "Inno Setup installed successfully"
+
+      
  
