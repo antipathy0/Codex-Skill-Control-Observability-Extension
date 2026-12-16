@@ -50,5 +50,15 @@ jobs:
 
           Write-Host "Inno Setup installed successfully"
 
+      - name: Build installer
+        run: |
+          python -B packaging/build.py --iscc "C:\Program Files\Inno Setup 7\ISCC.exe"
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v6
+        with:
+          name: CodexSkillBar-Windows-x64
+          path: dist/
+          if-no-files-found: error
       
  
