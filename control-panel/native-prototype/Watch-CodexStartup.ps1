@@ -1,10 +1,11 @@
 param(
+    [switch]$OnLogin,
     [switch]$Stop,
     [switch]$ObserveOnly,
     [ValidateRange(1,600)][int]$Seconds
 )
 $ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+if (!$OnLogin) { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) }
 
 $stopName = 'Local\PersonalSkills.StopCodexWatcher'
 if ($Stop) {
@@ -16,19 +17,30 @@ if ($Stop) {
 
 . (Join-Path $PSScriptRoot 'StartupRecovery.ps1')
 
+function Test-LoginEnabled {
+    $command = [Microsoft.Win32.Registry]::GetValue(
+        'HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run','CodexSkillBar',$null)
+    return $command -eq ('"' + $launcher + '" -WatchOnLogin') -and [IO.File]::Exists($launcher)
+}
+
 $watchLock = [Threading.Mutex]::new($false, 'Local\PersonalSkills.CodexWatcher')
 $watching = $false
 $stopEvent = $null
 $launchLock = $null
 $identity = $null
 try {
-    try { $watching = $watchLock.WaitOne(0) } catch [Threading.AbandonedMutexException] { $watching = $true }
+    # Allow the previous version's watcher to notice the replaced launcher and exit.
+    $waitMs = if ($OnLogin) { 5000 } else { 0 }
+    try { $watching = $watchLock.WaitOne($waitMs) } catch [Threading.AbandonedMutexException] { $watching = $true }
     if (!$watching) { return }
     $stopEvent = [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::ManualReset, $stopName)
     $launchLock = [Threading.Mutex]::new($false, 'Local\PersonalSkills.CodexLaunch')
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     $sessionId = (Get-Process -Id $PID).SessionId
     $launcher = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../dist/CodexSkillBar.exe'))
+    if ($OnLogin -and !(Test-LoginEnabled)) { return }
+    $initialWrite = [IO.File]::GetLastWriteTimeUtc($launcher)
+    $nextLoginCheck = [datetime]::MinValue
     $startedWatching = [datetime]::UtcNow
     $previouslyRunning = $true  # Require an observed idle state. Never act on an existing session.
     $previousProcessIds = $null
@@ -39,6 +51,10 @@ try {
     $deadline = if ($Seconds) { $startedWatching.AddSeconds($Seconds) } else { [datetime]::MaxValue }
     '{"phase":"watcher-ready"}'
     do {
+        if ($OnLogin -and [datetime]::UtcNow -ge $nextLoginCheck) {
+            $nextLoginCheck = [datetime]::UtcNow.AddSeconds(2)
+            if (!(Test-LoginEnabled) -or [IO.File]::GetLastWriteTimeUtc($launcher) -ne $initialWrite) { break }
+        }
         $processes = [Diagnostics.Process]::GetProcessesByName('ChatGPT')
         try {
             $local = @($processes | Where-Object { $_.SessionId -eq $sessionId })

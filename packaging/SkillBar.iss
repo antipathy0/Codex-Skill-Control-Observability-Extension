@@ -11,6 +11,8 @@ AppPublisherURL={#ProductUrl}
 AppSupportURL={#ProductUrl}/issues
 AppUpdatesURL={#ProductUrl}/releases
 VersionInfoVersion={#ProductVersion}.0
+VersionInfoProductName={#ProductName}
+VersionInfoTextVersion={#ProductVersion}.0
 DefaultDirName={localappdata}\Programs\CodexSkillBar
 DefaultGroupName={#ProductName}
 PrivilegesRequired=lowest
@@ -44,6 +46,10 @@ chinesesimp.WelcomeLabel2=在 Microsoft Store 版 Codex 中搜索和调用 Skill
 [CustomMessages]
 english.Diagnostics=Compatibility check
 chinesesimp.Diagnostics=兼容性诊断
+english.Settings=Startup and updates
+chinesesimp.Settings=启动与更新
+english.Login=Watch for Codex launches when I sign in to Windows
+chinesesimp.Login=登录 Windows 后监听 Codex 启动
 english.NoAudit=Start without usage recording
 chinesesimp.NoAudit=启动且不采集调用记录
 english.LaunchBar=Launch Codex Skill Bar (exit Codex first)
@@ -51,15 +57,50 @@ chinesesimp.LaunchBar=启动 Codex Skill Bar（请先完全退出 Codex）
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "loginwatch"; Description: "{cm:Login}"; Flags: unchecked; Check: IsFreshInstall
 
 [Files]
 Source: "{#Payload}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
 
 [Icons]
+Name: "{group}\{cm:Settings}"; Filename: "{app}\{#Launcher}"; WorkingDir: "{app}"; Parameters: "-Settings"
 Name: "{group}\{#ProductName}"; Filename: "{app}\{#Launcher}"; WorkingDir: "{app}"
 Name: "{group}\{cm:Diagnostics}"; Filename: "{app}\{#Launcher}"; Parameters: "-CheckCompatibility"; WorkingDir: "{app}"
 Name: "{group}\{cm:NoAudit}"; Filename: "{app}\{#Launcher}"; Parameters: "-NoSkillAudit"; WorkingDir: "{app}"
 Name: "{userdesktop}\{#ProductName}"; Filename: "{app}\{#Launcher}"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Run]
+Filename: "{app}\{#Launcher}"; Parameters: "-WatchOnLogin"; Flags: nowait runhidden; Check: LoginEnabled
 Filename: "{app}\{#Launcher}"; Description: "{cm:LaunchBar}"; Flags: postinstall nowait skipifsilent unchecked
+
+[Registry]
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "CodexSkillBar"; ValueData: """{app}\{#Launcher}"" -WatchOnLogin"; Tasks: loginwatch; Flags: createvalueifdoesntexist
+
+[Code]
+const
+  RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+
+function IsFreshInstall: Boolean;
+begin
+  Result := not RegKeyExists(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{DBA94401-7C32-442A-9600-AB27BF46DE0F}_is1')
+    and not RegValueExists(HKCU, RunKey, 'CodexSkillBar');
+end;
+
+function LoginEnabled: Boolean;
+var
+  Command: String;
+begin
+  Result := RegQueryStringValue(HKCU, RunKey, 'CodexSkillBar', Command) and
+    (CompareText(Command, ExpandConstant('"{app}\{#Launcher}" -WatchOnLogin')) = 0);
+end;
+
+procedure CurUninstallStepChanged(Step: TUninstallStep);
+begin
+  if Step = usUninstall then begin
+    if LoginEnabled then
+      RegDeleteValue(HKCU, RunKey, 'CodexSkillBar');
+    RegDeleteValue(HKCU, 'Software\CodexSkillBar', 'AutoUpdate');
+    RegDeleteValue(HKCU, 'Software\CodexSkillBar', 'LastChecked');
+    RegDeleteValue(HKCU, 'Software\CodexSkillBar', 'UpdateStatus');
+  end;
+end;

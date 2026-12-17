@@ -32,6 +32,7 @@
     automatic: "m13 2-8 12h6l-1 8 9-12h-7l1-8Z",
     report: "M20 11.5a7.5 7.5 0 0 1-7.5 7.5H9l-4 2v-4a7.5 7.5 0 0 1 7.5-13A7.5 7.5 0 0 1 20 11.5ZM9.5 11.5l2 2 3.5-3.5",
     power: "M12 3v9m-5.5-7a8 8 0 1 0 11 0",
+    settings: "M3 6h4m4 0h10M3 12h10m4 0h4M3 18h4m4 0h10M7 6a2 2 0 1 0 4 0 2 2 0 1 0-4 0m6 6a2 2 0 1 0 4 0 2 2 0 1 0-4 0m-6 6a2 2 0 1 0 4 0 2 2 0 1 0-4 0",
     statistics: "M4 4v16h16M8 16v-4m4 4V7m4 9v-6m4 6V5",
     diagnosis: "M3 12h5l2.5-7 4 14 2.5-7h4",
   };
@@ -526,6 +527,13 @@
   checkDialog.querySelector("header").append(setIcon(localButton("", () => checkDialog.close()), "remove", "关闭诊断"));
   const fullCheck = checkDialog.querySelector("input");
   const checkButton = localButton("兼容性诊断", openCheck);
+  const settingsButton = localButton("启动与更新", event => {
+    if (!event.isTrusted || compatibilityAction || !moreMenu.matches(":popover-open")) return;
+    moreMenu.hidePopover();
+    compatibilityAction = "settings";
+  });
+  settingsButton.prepend(icon("settings"));
+  settingsButton.hidden = true;
   checkButton.prepend(icon("diagnosis"));
   const checkLink = localButton("运行诊断", openCheck);
   checkLink.className = "check-link";
@@ -579,6 +587,7 @@
     const next = finished ? result.capabilities : null;
     const needsRestart = Boolean(result?.restartNeeded);
     checkButton.hidden = false;
+    settingsButton.hidden = !view.installed;
     checkLink.hidden = !running && !needsRestart && capabilities.audit;
     checkLink.textContent = running ? "诊断中…" : needsRestart ? "待重启" : "运行诊断";
     checkDialog.querySelector(".build").textContent = "Codex " + build;
@@ -680,7 +689,7 @@
     more.classList.add("more");
     moreMenu.addEventListener("beforetoggle", hideTooltip, {signal: events.signal});
     more.popoverTargetElement = moreMenu;
-    moreMenu.append(usageButton, checkButton, stopButton);
+    moreMenu.append(usageButton, checkButton, settingsButton, stopButton);
     actions.append(checkLink, fold, more, moreMenu);
     scopeBar.append(caption, actions);
   // ui:start hints

@@ -721,10 +721,14 @@ class CompatibilityCheck:
         self.reply = progress.with_suffix(".check")
         self.request = None
         self.active = {key: features[key] for key in CAPABILITIES}
-        self.view = {"build": build, "phase": "idle", "capabilities": self.active}
+        self.installed = (ROOT.parents[1] / "runtime" / "python.exe").is_file()
+        self.settings_request = None
+        self.view = {"build": build, "phase": "idle", "capabilities": self.active, "installed": self.installed}
         self.deadline = 0
 
     def update(self, action):
+        if action == "settings" and self.installed:
+            self.settings_request = token_hex(16)
         if self.request is not None:
             try:
                 response = json.loads(self.reply.read_text(encoding="utf-8-sig"))
@@ -740,7 +744,7 @@ class CompatibilityCheck:
         if action in ("basic", "full"):
             self.request = {"id": token_hex(16), "mode": action}
             self.deadline = monotonic() + 345
-            self.view = {"build": self.view["build"], "capabilities": self.active,
+            self.view = {"build": self.view["build"], "capabilities": self.active, "installed": self.installed,
                          "phase": "running", "mode": action}
         elif action == "restart-now" and self.view["phase"] == "finished":
             return self.view["result"].get("restartNeeded") is True
@@ -908,6 +912,7 @@ def run_linked(pipe, target, session, context, install, directory, *, cli_execut
                 if check:
                     summary["activeCapabilities"] = check.active
                     summary["checkRequest"] = check.request
+                    summary["settingsRequest"] = check.settings_request
                 if summary != reported and write_progress(progress, summary):
                     reported = summary
             sleep(0.35)
