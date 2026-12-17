@@ -49,7 +49,8 @@ assert p.data["test"] == 123 and p.audit_path.is_file()
 
 $originalPath = $env:PATH
 try {
-    $options = $quiet + @('/LANG=chinesesimp',('/DIR="' + $app + '"'),'/MERGETASKS=!desktopicon')
+    $language = if ((Get-UICulture).Name -like 'zh-*') { 'chinesesimp' } else { 'english' }
+    $options = $quiet + @("/LANG=$language",('/DIR="' + $app + '"'),'/MERGETASKS=!desktopicon')
     Invoke-TestSetup $setup $options
     if (!(Test-Path -LiteralPath $bin) -or !(Test-Path -LiteralPath $uninstall)) { throw 'Missing installed launcher.' }
     $shell = New-Object -ComObject WScript.Shell
@@ -62,7 +63,8 @@ try {
     if ($shortcuts.Count -ne 4 -or ($shortcuts | Where-Object { $_.TargetPath -ine $bin }) -or
         ($shortcuts.Arguments -notcontains '-Settings') -or
         ($shortcuts.Arguments -notcontains '-CheckCompatibility') -or ($shortcuts.Arguments -notcontains '-NoSkillAudit')) {
-        throw 'Shortcut mismatch.'
+        $actual = $shortcuts | ForEach-Object { "[$($_.Arguments)] -> $($_.TargetPath)" }
+        throw "Shortcut mismatch in $links (language $language). Expected four entries for $bin. Found $($shortcuts.Count): $($actual -join ', ')"
     }
     $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot;$env:SystemRoot\System32\WindowsPowerShell\v1.0"
     if (Get-Command python.exe -ErrorAction SilentlyContinue) { throw 'Unexpected system Python.' }
