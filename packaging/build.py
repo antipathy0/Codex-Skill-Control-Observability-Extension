@@ -14,13 +14,13 @@ BUILD = ROOT / "build"
 DIST = ROOT / "dist"
 PANEL = Path("control-panel")
 NATIVE = PANEL / "native-prototype"
-VERSION = "0.1.0"
+VERSION = (ROOT / "VERSION").read_text(encoding="ascii").strip()
 PYTHON = ("python.zip", "https://www.python.org/ftp/python/3.14.7/python-3.14.7-embed-amd64.zip",
           "d297e5ff019966817ad8502465176139f2d3d840fa4ed84b13bed399a6ab1f15")
 YAML = ("pyyaml.whl", "https://files.pythonhosted.org/packages/23/20/bb6982b26a40bb43951265ba29d4c246ef0ff59c9fdcdf0ed04e0687de4d/pyyaml-6.0.3-cp314-cp314-win_amd64.whl",
         "4a2e8cebe2ff6ab7d1050ecd59c25d4c8bd7e6f400f5f82b96557ac0abafd0ac")
 BACKEND = "catalog.py client_view.py controller.py native.py native_panel.py runtime.py usage_report.py"
-HOST = ("Launch.ps1 Get-HostPackage.ps1 StartupRecovery.ps1 Watch-CodexStartup.ps1 "
+HOST = ("Launch.ps1 Get-HostPackage.ps1 StartupRecovery.ps1 Watch-CodexStartup.ps1 Settings.ps1 Updates.ps1 "
         "acceptance.py compatibility.json loader.py mount_state.py toolbar.js")
 LAUNCHER = Path("dist/CodexSkillBar.exe")
 POWERSHELL = ["powershell.exe", "-NoProfile", "-NonInteractive"]
@@ -41,7 +41,7 @@ def dependency(spec):
 
 
 def prepare(payload, launcher):
-    files = [Path("docs/toolbar.png"), Path("LICENSE"), Path("README.md"), Path("COMPATIBILITY.md"), Path("CHANGELOG.md"), NATIVE / "README.md"]
+    files = [Path("VERSION"), Path("docs/toolbar.png"), Path("LICENSE"), Path("README.md"), Path("COMPATIBILITY.md"), Path("CHANGELOG.md"), NATIVE / "README.md"]
     files += [PANEL / name for name in BACKEND.split()] + [NATIVE / name for name in HOST.split()]
     for relative in files + [LAUNCHER]:
         target = payload / relative

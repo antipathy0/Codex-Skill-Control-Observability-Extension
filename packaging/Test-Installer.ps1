@@ -1,7 +1,12 @@
-param([switch]$SimulateUpdate)
+param([switch]$SimulateUpdate, [switch]$WithoutCodex, [switch]$RequireSigned)
 $ErrorActionPreference = 'Stop'
+if ($WithoutCodex -and $SimulateUpdate) { throw 'Simulation requires Codex.' }
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
-$setup = Join-Path $repo 'dist\CodexSkillBar-0.1.0-windows-x64-setup.exe'
+$version = (Get-Content -Raw -LiteralPath (Join-Path $repo 'VERSION')).Trim()
+$setup = Join-Path $repo "dist\CodexSkillBar-$version-windows-x64-setup.exe"
+$setupInfo = (Get-Item -LiteralPath $setup).VersionInfo
+if ($setupInfo.FileVersion.Trim() -ne "$version.0" -or $setupInfo.ProductName.Trim() -ne 'Codex Skill Bar') { throw 'Wrong setup version.' }
+if ($RequireSigned -and (Get-AuthenticodeSignature -LiteralPath $setup).Status -ne 'Valid') { throw 'Invalid installer signature.' }
 $registration = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{DBA94401-7C32-442A-9600-AB27BF46DE0F}_is1'
 foreach ($root in 'HKCU:', 'HKLM:') {
     if (Test-Path -LiteralPath "$root\$registration") { throw 'Use a test account without an existing installation.' }
@@ -49,7 +54,13 @@ try {
     if (!(Test-Path -LiteralPath $bin) -or !(Test-Path -LiteralPath $uninstall)) { throw 'Missing installed launcher.' }
     $shell = New-Object -ComObject WScript.Shell
     $shortcuts = @(Get-ChildItem -LiteralPath $links -Filter '*.lnk' | ForEach-Object { $shell.CreateShortcut($_.FullName) })
-    if ($shortcuts.Count -ne 3 -or ($shortcuts | Where-Object { $_.TargetPath -ine $bin }) -or
+    if ($RequireSigned) {
+        $signature = Get-AuthenticodeSignature -LiteralPath $bin
+        if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -ne
+            (Get-AuthenticodeSignature -LiteralPath $setup).SignerCertificate.Thumbprint) { throw 'Invalid inner signature.' }
+    }
+    if ($shortcuts.Count -ne 4 -or ($shortcuts | Where-Object { $_.TargetPath -ine $bin }) -or
+        ($shortcuts.Arguments -notcontains '-Settings') -or
         ($shortcuts.Arguments -notcontains '-CheckCompatibility') -or ($shortcuts.Arguments -notcontains '-NoSkillAudit')) {
         throw 'Shortcut mismatch.'
     }
@@ -60,6 +71,7 @@ try {
     Invoke-TestSetup $setup $options
     Test-IsolatedState verify
     Write-Output 'Install, shortcuts, reinstall and retained preferences passed.'
+    if ($WithoutCodex) { return }
     $probe = Start-Process -FilePath $bin -ArgumentList '-MountStatus' -WindowStyle Hidden -Wait -PassThru
     if ($probe.ExitCode) { throw 'Installed launcher failed.' }
     Write-Output 'CodexSkillBar.exe started with no system Python on PATH.'

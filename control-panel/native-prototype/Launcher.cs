@@ -8,8 +8,6 @@ using System.Text.RegularExpressions;
 [assembly: System.Reflection.AssemblyTitle("Codex Skill Bar")]
 [assembly: System.Reflection.AssemblyProduct("Codex Skill Bar")]
 [assembly: System.Reflection.AssemblyCompany("antipathy0")]
-[assembly: System.Reflection.AssemblyVersion("0.1.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("0.1.0.0")]
 
 internal static class Launcher
 {
@@ -38,7 +36,10 @@ internal static class Launcher
             bool observe = args.Length == 2 && args[1].Equals("-ObserveOnly", StringComparison.OrdinalIgnoreCase);
             bool watch = (args.Length == 1 || observe) && args[0].Equals("-Watch", StringComparison.OrdinalIgnoreCase);
             bool stop = args.Length == 1 && args[0].Equals("-StopWatching", StringComparison.OrdinalIgnoreCase);
-            string script = Path.Combine(source, watch || stop ? "Watch-CodexStartup.ps1" : "Launch.ps1");
+            bool login = args.Length == 1 && args[0] == "-WatchOnLogin";
+            bool settings = args.Length == 1 && args[0] == "-Settings";
+            string script = Path.Combine(source, settings ? "Settings.ps1" :
+                watch || stop || login ? "Watch-CodexStartup.ps1" : "Launch.ps1");
             if (!File.Exists(script))
                 throw new FileNotFoundException("Launcher script missing. Reinstall Codex Skill Bar or rebuild the source checkout.", script);
 
@@ -50,7 +51,7 @@ internal static class Launcher
             {
                 FileName = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"),
                 Arguments = "-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File \"" + script + "\"" +
-                    (watch ? (observe ? " -ObserveOnly" : "") : stop ? " -Stop" : status ? " -MountStatus"
+                    (login ? " -OnLogin" : settings ? "" : watch ? (observe ? " -ObserveOnly" : "") : stop ? " -Stop" : status ? " -MountStatus"
                         : " -Background -Daily -Wait 120 " + String.Join(" ", args)),
                 WorkingDirectory = source,
                 UseShellExecute = false,
@@ -60,6 +61,14 @@ internal static class Launcher
                 StandardOutputEncoding = Encoding.UTF8,
                 StandardErrorEncoding = Encoding.UTF8
             };
+            // The opt-in login listener must not keep the installer mutex or EXE open.
+            if (login)
+            {
+                start.WorkingDirectory = Environment.SystemDirectory;
+                start.RedirectStandardOutput = start.RedirectStandardError = false;
+                start.StandardOutputEncoding = start.StandardErrorEncoding = null;
+                using (Process listener = Process.Start(start)) { return 0; }
+            }
             using (Process process = Process.Start(start))
             {
                 var errors = process.StandardError.ReadToEndAsync();

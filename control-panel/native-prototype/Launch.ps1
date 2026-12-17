@@ -157,6 +157,8 @@ $report = $null
 $progressFile = $null
 $recoveryPending = [bool]$AfterStartupRecovery
 $lastCheckId = $null
+$lastSettingsId = $null
+$installed = Test-Path -LiteralPath (Join-Path $PSScriptRoot '../../runtime/python.exe') -PathType Leaf
 $restartReady = $false
 try {
     if ($Daily -or $mountCheck -or $SimulateUpdate) {
@@ -272,6 +274,13 @@ try {
                 }
                 if ($status.loaderPid) { $loaderPid = $status.loaderPid }
                 if ($Daily -and $status.phase -eq 'backend-ready') {
+                    if ($installed -and $status.settingsRequest -cmatch '^[0-9a-f]{32}$' -and
+                            $status.settingsRequest -ne $lastSettingsId) {
+                        $lastSettingsId = $status.settingsRequest
+                        try {
+                            Start-Process -FilePath (Join-Path $PSScriptRoot '../../dist/CodexSkillBar.exe') -ArgumentList '-Settings' -WindowStyle Hidden
+                        } catch { Write-Warning 'Settings unavailable. Use the Start menu.' }
+                    }
                     $request = $status.checkRequest
                     if ($request.id -cmatch '^[0-9a-f]{32}$' -and $request.id -ne $lastCheckId -and
                             $request.mode -cin @('basic','full')) {
@@ -357,6 +366,15 @@ try {
     }
     if ($locked) { $mutex.ReleaseMutex() }
     if ($mutex) { $mutex.Dispose() }
+    if ($Daily -and $installed -and $clientStarted -and !$restartReady -and $result.state -eq 'mounted') {
+        try {
+            if ([Microsoft.Win32.Registry]::GetValue('HKEY_CURRENT_USER\Software\CodexSkillBar','AutoUpdate',0) -eq 1) {
+                $update = Join-Path $PSScriptRoot 'Updates.ps1'
+                Start-Process -FilePath "$PSHOME\powershell.exe" -WindowStyle Hidden -WorkingDirectory $env:TEMP -ArgumentList @(
+                    '-NoProfile','-NonInteractive','-ExecutionPolicy','RemoteSigned','-File',('"' + $update + '"'),'-Automatic')
+            }
+        } catch { Write-Warning 'Update check deferred.' }
+    }
     if ($restartReady) {
         $launcher = Join-Path $PSScriptRoot '../../dist/CodexSkillBar.exe'
         $relaunch = @{FilePath=$launcher; WindowStyle='Hidden'}

@@ -2,6 +2,8 @@ $ErrorActionPreference = 'Stop'
 $location = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../dist'))
 $output = Join-Path $location 'CodexSkillBar.exe'
 $source = Join-Path $PSScriptRoot 'Launcher.cs'
+$version = (Get-Content -LiteralPath (Join-Path $PSScriptRoot '../../VERSION') -Raw).Trim()
+if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Invalid VERSION' }
 $icon = Join-Path $PSScriptRoot 'SkillBar.ico'
 $compiler = Join-Path ([Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeDirectory()) 'csc.exe'
 if (![IO.File]::Exists($compiler)) {
@@ -13,8 +15,10 @@ if (![IO.File]::Exists($compiler)) {
 
 [IO.Directory]::CreateDirectory($location) | Out-Null
 $temporary = Join-Path $location ([Guid]::NewGuid().ToString('N') + '.exe')
+$attributes = [IO.Path]::ChangeExtension($temporary, 'cs')
 try {
-    $compilerOutput = & $compiler /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 "/win32icon:$icon" "/out:$temporary" $source
+    [IO.File]::WriteAllText($attributes, "[assembly: System.Reflection.AssemblyVersion(`"$version.0`")]`n[assembly: System.Reflection.AssemblyFileVersion(`"$version.0`")]")
+    $compilerOutput = & $compiler /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 "/win32icon:$icon" "/out:$temporary" $source $attributes
     if ($LASTEXITCODE -ne 0) { throw ($compilerOutput -join [Environment]::NewLine) }
     if ([IO.File]::Exists($output)) {
         $backup = [IO.Path]::ChangeExtension($temporary, 'previous')
@@ -29,4 +33,5 @@ try {
     $output
 } finally {
     [IO.File]::Delete($temporary)
+    [IO.File]::Delete($attributes)
 }

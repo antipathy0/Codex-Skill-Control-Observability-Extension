@@ -33,11 +33,23 @@ python -B packaging/build.py --iscc "C:\Program Files\Inno Setup 7\ISCC.exe"
 ```powershell
 python -B packaging/build.py --signed-launcher .\signed\CodexSkillBar.exe --iscc "C:\Program Files\Inno Setup 7\ISCC.exe"
 # 安装包签回并放入 dist 后
-$file = Get-Item .\dist\CodexSkillBar-0.1.0-windows-x64-setup.exe
+$version = (Get-Content -Raw VERSION).Trim()
+$file = Get-Item ".\dist\CodexSkillBar-$version-windows-x64-setup.exe"
 Get-AuthenticodeSignature -LiteralPath $file.FullName
 $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
 "$hash  $($file.Name)" | Set-Content -Encoding ascii -LiteralPath ($file.FullName + '.sha256')
 & .\packaging\Test-Installer.ps1
 ```
 
-升级时保持 `SkillBar.iss` 的 AppId 不变，并同步启动器、构建脚本和安装测试的版本号。Windows 设置卸载仅移除程序及安装程序创建的入口，保留用户数据与诊断资料。
+升级时保持 `SkillBar.iss` 的 AppId 不变。修改根目录的 `VERSION`，使用与该版本完全匹配的标签，例如 `v0.2.0`。卸载会移除本安装的登录项和更新设置，保留偏好、调用记录与诊断资料。
+
+## GitHub Actions 和 SignPath
+
+向 main 提交 PR、推送到 main、推送 v 开头的标签或手动运行都会触发 Windows Build。工作流在 GitHub 托管的 Windows 环境里运行回归和打包，用 `-WithoutCodex` 测试安装、重装和卸载。此模式跳过真实 Codex 挂载，不能代替本地客户端验收。普通构建只提供名称带 unsigned 的安装包与摘要归档，不创建 Release。
+
+签名默认关闭。获批后按 [SignPath 接入说明](https://docs.signpath.io/trusted-build-systems/github) 和 [基金会要求](https://signpath.org/terms) 配置。
+
+1. 连接 GitHub 仓库和 SignPath 项目，配置审批人和正式签名策略，补全项目主页及发布页的 Code signing policy。设置两份 ZIP 文件配置，分别只签署包根的 `CodexSkillBar.exe` 和 `CodexSkillBar-*-windows-x64-setup.exe`。
+2. 保护 `v*` 标签，限制创建者。创建 GitHub 环境 `signing`，限制为正式标签并要求审批。仅在该环境中保存提交者密钥 `SIGNPATH_API_TOKEN`。设置环境变量 `SIGNPATH_ORGANIZATION_ID`、`SIGNPATH_PROJECT_SLUG`、`SIGNPATH_POLICY_SLUG`、`SIGNPATH_LAUNCHER_CONFIG` 和 `SIGNPATH_SETUP_CONFIG`，后两项对应上述配置的 slug。
+3. 核对以上设置后，将仓库变量 `SIGNPATH_ENABLED` 设为 `true`。仅原仓库受保护标签的 push 可进入签名作业。先签署启动器，重新打包，再签署安装包。两次申请各等待最多一小时。工作流核对内外签名后重新计算摘要。
+4. 从同次构建名称以 `-signed` 结尾的归档中取出安装包和校验文件，核验发布者及版本后手动上传到对应正式 Release，保持文件名不变。不要分发中间产物。无签名的旧版本需要手动安装首个签名版。

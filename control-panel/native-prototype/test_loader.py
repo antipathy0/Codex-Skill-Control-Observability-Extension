@@ -13,6 +13,22 @@ import loader
 
 
 class StorageTests(unittest.TestCase):
+    def test_settings_request_is_installed_only_and_separate_from_diagnostics(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            with patch.object(loader, "ROOT", root / "control-panel" / "native-prototype"):
+                for installed in (False, True):
+                    if installed:
+                        (root / "runtime").mkdir()
+                        (root / "runtime" / "python.exe").touch()
+                    check = loader.CompatibilityCheck(root / "progress", "test", loader.mount_state.MOUNT_ONLY)
+                    self.assertEqual(check.view["installed"], installed)
+                    self.assertFalse(check.update("settings"))
+                    self.assertIsNone(check.request)
+                    self.assertEqual(bool(check.settings_request), installed)
+                    check.update("basic")
+                    self.assertEqual(check.view["installed"], installed)
+
     def test_installed_state_survives_directory_changes_and_is_separate_from_source(self):
         with TemporaryDirectory() as folder:
             home = Path(folder)
