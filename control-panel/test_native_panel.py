@@ -33,7 +33,7 @@ class FreshCatalogTests(unittest.TestCase):
             ("preview", "Quick preview", "未分类"), ("custom", "生成电子表格", "Office"),
         ]
         with TemporaryDirectory() as folder:
-            root = Path(folder)
+            root = Path(folder).resolve()
             for name, description, _ in examples:
                 path = root / ".agents" / "skills" / name / "SKILL.md"
                 path.parent.mkdir(parents=True)
@@ -52,7 +52,8 @@ class NativePanelTest(unittest.TestCase):
     def setUp(self):
         temporary = TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        # Windows runners may give TEMP an 8.3 alias. Match the paths returned by the panel.
+        self.root = Path(temporary.name).resolve()
         self.state = self.root / "preferences"
         self.projects = {}
         self.rollouts = {}
