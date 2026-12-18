@@ -18,6 +18,8 @@
 
 ## 可选启动方式
 
+安装版可从开始菜单的「Codex Skill Bar → 启动与更新」开关登录监听并保存。以下命令在源码根目录执行。
+
 - `& .\dist\CodexSkillBar.exe -Watch` 启动当前会话的监听器。加 `-ObserveOnly` 仅观察。使用 `& .\dist\CodexSkillBar.exe -StopWatching` 停止。监听器只尝试接手刚启动且尚未显示主窗口的受支持进程。
 - `& .\control-panel\native-prototype\Attach-ChatGPTShortcut.ps1 -Shortcut "已有快捷方式的完整路径.lnk" -Check` 检查兼容性（仅源码版）。去掉 `-Check` 会备份并接入该快捷方式，改用 `-Restore` 可恢复。移动或删除源码前请先恢复快捷方式。
 

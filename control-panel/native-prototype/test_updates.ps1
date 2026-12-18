@@ -8,7 +8,17 @@ $asset = @{name=$name; state='uploaded'; size=123; digest=('sha256:' + 'a'*64)
 $release = @{draft=$false; prerelease=$false; tag_name='v0.10.0'; assets=@($asset)}
 $update = Get-UpdateCandidate $release $current
 Assert-Update ($update.Ready -and $update.Version -eq [version]'0.10.0') 'Numeric version ordering'
-foreach ($tag in @("'CodexSkillBar'v0.1.0",'v0.1.0','v0.2.0')) {
+$published = @{draft=$false; prerelease=$false; tag_name='CodexSkillBar-v0.2.0'; assets=@()}
+$notice = Get-UpdateCandidate $published ([version]'0.1.0')
+Assert-Update ($notice.Version -eq $current -and !$notice.Ready) 'Release page fallback must only notify'
+$legacyAsset = $asset.Clone()
+$legacyAsset.name = 'CodexSkillBar-0.2.0-windows-x64-setup.exe'
+$legacyAsset.browser_download_url = "https://github.com/$repository/releases/download/CodexSkillBar-v0.2.0/$($legacyAsset.name)"
+$published.assets = @($legacyAsset)
+Assert-Update (Get-UpdateCandidate $published ([version]'0.1.0')).Ready 'Existing release URL'
+$legacyAsset.browser_download_url = $legacyAsset.browser_download_url.Replace('CodexSkillBar-v0.2.0','v0.2.0')
+Assert-Update (!(Get-UpdateCandidate $published ([version]'0.1.0')).Ready) 'Reject mismatched tag and URL'
+foreach ($tag in @("'CodexSkillBar'v0.1.0",'CodexSkillBar-v0.2.0','v0.1.0','v0.2.0')) {
     $release.tag_name = $tag
     Assert-Update (!(Get-UpdateCandidate $release $current)) "No downgrade: $tag"
 }
