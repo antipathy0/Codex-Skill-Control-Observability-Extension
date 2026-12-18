@@ -7,16 +7,18 @@ $binary = Join-Path $root 'dist\CodexSkillBar.exe'
 
 function Get-UpdateCandidate($release, [version]$current) {
     if ($release.draft -ne $false -or $release.prerelease -ne $false) { return }
-    # The initial public release used a nonstandard tag.
+    # Both manual releases predate the vX.Y.Z tag convention.
     if ($release.tag_name -ceq "'CodexSkillBar'v0.1.0") { return }
-    if ($release.tag_name -cnotmatch '\Av((?:0|[1-9]\d{0,4})\.(?:0|[1-9]\d{0,4})\.(?:0|[1-9]\d{0,4}))\z') {
+    $tag = $release.tag_name
+    if ($tag -ceq 'CodexSkillBar-v0.2.0') { $tag = 'v0.2.0' }
+    if ($tag -cnotmatch '\Av((?:0|[1-9]\d{0,4})\.(?:0|[1-9]\d{0,4})\.(?:0|[1-9]\d{0,4}))\z') {
         throw 'Unexpected stable release tag'
     }
     $version = [version]$Matches[1]
     if ($version -le $current) { return }
     $name = "CodexSkillBar-$version-windows-x64-setup.exe"
     $assets = @($release.assets | Where-Object { $_.name -ceq $name -and $_.state -eq 'uploaded' })
-    $url = "https://github.com/$repository/releases/download/v$version/$name"
+    $url = "https://github.com/$repository/releases/download/$($release.tag_name)/$name"
     $asset = $assets[0]
     $ready = $assets.Count -eq 1 -and $asset.browser_download_url -ceq $url -and
         $asset.digest -cmatch '\Asha256:[a-f0-9]{64}\z' -and $asset.size -gt 0 -and $asset.size -le 67108864
